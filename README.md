@@ -20,7 +20,7 @@ The first Rust core lives in `crates/odin-core` and already separates typed
 documents, ingest ports, normalization, and repository persistence so unit tests
 can use mocked inputs and pipeline smokes can prove typed handoff without
 booting the whole daemon. Gjallar is not part of that Rust record spine: it is
-the Yggdrasil-resident C# composition daemon in `F:\Projects\Gjallar`. It
+the Yggdrasil-resident C# composition daemon in `GameCult/Gjallar`. It
 consumes Odin's accepted provider snapshot and publishes one tiled
 `gjallar.overview` Eve surface for GUI, TUI, and agent lowerers.
 
@@ -64,7 +64,7 @@ Local package surfaces:
 
 - Organ contract: `docs/gjallar.md`
 - Branding Persona state: `personas/gjallar.persona_state.cc`
-- Runtime source: `F:\Projects\Gjallar`
+- Runtime source: `GameCult/Gjallar`
 - Avatar asset: `assets/personas/gjallar-avatar.png`
 - Pixel avatar: `assets/personas/gjallar-avatar-pixel-256.png`
 
