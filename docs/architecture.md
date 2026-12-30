@@ -37,18 +37,15 @@ Verse / host / device / provider inputs
   -> compact display feeds
 ```
 
-The first Rust core lives in `crates/odin-core`:
+The shared Rust crate lives in `crates/odin-core`:
 
 - `documents.rs`: typed Odin records and the CultMesh document set.
-- `ports.rs`: narrow ingest traits plus clock injection for deterministic tests.
-- `pipeline.rs`: collection and normalization from input observations to typed
-  Odin records.
-- `repository.rs`: `OdinRepository` abstraction, in-memory mock repository, and
-  CultMesh-backed repository.
+- `discovery.rs`: provider-endpoint discovery over `EveProviderAdvertisementRecord`.
 
 The deployed body is `crates/odin-daemon`, built and run by Idunn from
-`deployment/idunn/recipe.toml`. `crates/odin-core` holds the typed record spine
-that the rest of the machine grows into.
+`deployment/idunn/recipe.toml`. `crates/odin-core` is consumed by external
+providers such as `GameCult/Muninn` (for provider advertisement schemas and
+endpoint discovery); `odin-daemon` does not depend on it.
 
 ## Runtime Body
 
@@ -60,8 +57,8 @@ Odin's executable body is split by ownership:
   runtime-topology correlation records, and answers CultNet/RUDP snapshot and
   document requests. Deployment, restart, and survival of this process are
   Idunn's.
-- `crates/odin-core`: typed Odin documents, ingest ports, normalization, and
-  CultMesh/CultCache repository boundaries.
+- `crates/odin-core`: typed Odin documents and provider-endpoint discovery
+  (`documents.rs` and `discovery.rs`).
 
 If a new owner is needed, name the owner and its invariant before adding code.
 
@@ -165,12 +162,14 @@ Verse announcement
 
 ## Test Surfaces
 
-Current Rust verification:
+Current `odin-core` verification:
 
-- `pipeline_collects_from_injected_ports`: proves ingest ports and clock injection.
-- `memory_repository_supports_fast_unit_tests`: proves repository consumers can test without CultMesh.
-- `cultmesh_repository_round_trips_typed_records`: proves typed Odin records
-  persist through CultMesh/CultCache and reload from `.cc`.
+- `muninn_media_documents_round_trip_through_cultmesh`: proves typed media
+  documents round-trip through CultMesh/CultCache.
+- `host_hint_matches_explicit_provider_identity_not_nested_mentions`: proves
+  provider host-hint matching checks explicit identity fields only.
+- `host_hint_matches_normalized_provider_catalog_identity`: proves normalized
+  provider catalog identity matching.
 
 ## Service Architecture Contract
 
