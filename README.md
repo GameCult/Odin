@@ -16,10 +16,9 @@ typed Odin records, persist through CultCache `.cc`, expose through CultMesh /
 CultNet document registries over the shared RUDP transport, and lower
 interface state through Eve/CultUI.
 
-The first Rust core lives in `crates/odin-core` and already separates typed
-documents, ingest ports, normalization, and repository persistence so unit tests
-can use mocked inputs and pipeline smokes can prove typed handoff without
-booting the whole daemon. Gjallar is not part of that Rust record spine: it is
+The shared Rust crate lives in `crates/odin-core` and holds Odin's typed
+documents and provider-endpoint discovery (`documents.rs` and `discovery.rs`).
+Gjallar is not part of that Rust record spine: it is
 the Yggdrasil-resident C# composition daemon in `GameCult/Gjallar`. It
 consumes Odin's accepted provider snapshot and publishes one tiled
 `gjallar.overview` Eve surface for GUI, TUI, and agent lowerers.
