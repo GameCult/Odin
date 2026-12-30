@@ -151,10 +151,7 @@ fn input_stream_matches_filter(stream: &Value, filter: &str) -> bool {
 }
 
 fn provider_matches_host_hint(value: &Value, host_hint: &str) -> bool {
-    let normalized = host_hint
-        .trim()
-        .trim_end_matches(".local")
-        .to_ascii_lowercase();
+    let normalized = normalized_host_fragment(host_hint);
     if normalized.is_empty() {
         return true;
     }
@@ -181,7 +178,11 @@ fn provider_matches_host_hint(value: &Value, host_hint: &str) -> bool {
 }
 
 fn normalized_host_fragment(value: &str) -> String {
-    value.trim().trim_end_matches(".local").to_ascii_lowercase()
+    value
+        .trim()
+        .to_ascii_lowercase()
+        .trim_end_matches(".local")
+        .to_string()
 }
 
 fn endpoint_looks_like_socket(endpoint: &str) -> bool {
@@ -270,6 +271,31 @@ mod tests {
                 transport_contains: Some("rudp"),
                 host_hint: Some("starfire"),
                 device_filter: Some("nav-windows-psnav-0"),
+            },
+            &mut matches,
+        );
+
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].address, "198.51.100.66:17888");
+    }
+
+    #[test]
+    fn host_hint_strips_mixed_case_local_suffix() {
+        let starfire_provider = json!({
+            "verseId": "starfire",
+            "routes": [{
+                "address": "198.51.100.66:17888",
+                "schema": "muninn.hid_controller_state.v1",
+                "transport": "cultnet.transport.rudp.v0"
+            }]
+        });
+
+        let mut matches = Vec::new();
+        collect_provider_endpoint_matches(
+            &starfire_provider,
+            &OdinEndpointQuery {
+                host_hint: Some("  STARFIRE.LOCAL  "),
+                ..Default::default()
             },
             &mut matches,
         );
