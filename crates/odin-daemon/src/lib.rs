@@ -4,7 +4,7 @@
 //! read-only projection, a trusted receive time with any service-owned
 //! presence, and narrow clock/store/signer implementations.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -738,13 +738,17 @@ impl CultCacheOdinTopologyStore {
             // Atomically preserve retired legacy publisher sequences in each
             // target's watermark record (failing closed on corrupt/duplicate watermarks).
             let stored_at = Utc::now().to_rfc3339();
+            let mut committed_floors = Vec::with_capacity(legacy_max.len());
             for (target, legacy_seq) in legacy_max {
                 let kept = upsert_watermark_strict(&mut retained, &target, legacy_seq, &stored_at)?;
-                self.record_floor(&target, kept);
+                committed_floors.push((target, kept));
             }
             if SingleFileMessagePackBackingStore::new(&self.path)
                 .compare_exchange_snapshot(&entries, &retained)?
             {
+                for (target, kept) in committed_floors {
+                    self.record_floor(&target, kept);
+                }
                 return Ok(removed);
             }
         }
@@ -1056,6 +1060,7 @@ fn decode_publisher_watermark(target: &str, envelope: &CultCacheEnvelope) -> Res
         schema == TOPOLOGY_PUBLISHER_WATERMARK_SCHEMA && stored_target == target,
         "Odin topology publisher watermark names another target or schema"
     );
+    parse_rfc3339_millis(&envelope.stored_at)?;
     Ok(sequence)
 }
 
@@ -1157,7 +1162,7 @@ pub struct OdinTopologyAuthority<P, S, K, C> {
     clock: C,
     idunn_anchor: ServiceIdentityTrustAnchor,
     policy: AuthenticationPolicy,
-    admitted_activations: std::sync::Mutex<BTreeMap<String, String>>,
+    admitted_activations: std::sync::Mutex<BTreeMap<String, BTreeSet<String>>>,
 }
 
 impl<P, S, K, C> OdinTopologyAuthority<P, S, K, C>
@@ -1191,15 +1196,21 @@ where
             .admitted_activations
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        map.insert(presence_key.to_string(), activation_sha256.to_string());
+        map.entry(presence_key.to_string())
+            .or_default()
+            .insert(activation_sha256.to_string());
     }
 
-    fn in_process_admitted_activation(&self, presence_key: &str) -> Option<String> {
+    fn has_in_process_admitted_activation(
+        &self,
+        presence_key: &str,
+        activation_sha256: &str,
+    ) -> bool {
         self.admitted_activations
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(presence_key)
-            .cloned()
+            .is_some_and(|set| set.contains(activation_sha256))
     }
 
     fn sign_admitted_activation(
@@ -1384,8 +1395,7 @@ where
             let proves_current_activation_for_backfill = matches!(
                 admitted,
                 SelectedPresence::Current { .. } | SelectedPresence::Expired(_)
-            ) || (matches!(admitted, SelectedPresence::Stale(_))
-                && correlation_proves_current);
+            ) || correlation_proves_current;
             let dependencies = self.dependency_evidence(
                 &projection.expected.dependencies,
                 &expected_projection_sha256,
@@ -1672,10 +1682,7 @@ where
             .as_ref()
             .is_some_and(|admitted| admitted.activation_sha256 == authority.activation_sha256());
         let admitted_activation_proves_current = disk_admitted_activation_proves_current
-            || self
-                .in_process_admitted_activation(&presence_key)
-                .as_deref()
-                == Some(authority.activation_sha256());
+            || self.has_in_process_admitted_activation(&presence_key, authority.activation_sha256());
         let selected = if let Some((bytes, received_at)) = incoming {
             if let Some(stored_presence) = observed
                 .presence
@@ -1741,8 +1748,14 @@ where
                     }
                 }
                 None => {
-                    if disk_admitted_activation_proves_current
-                        || correlation_proves_current_activation
+                    // Allow clean recovery when the topology store was completely wiped
+                    // (presence, admitted_activation, and correlation are all absent),
+                    // while refusing partial-deletion or old-activation replay attacks.
+                    let cleanly_wiped = observed.admitted_activation.is_none()
+                        && observed.correlation.is_none();
+                    if !cleanly_wiped
+                        && (admitted_activation_proves_current
+                            || correlation_proves_current_activation)
                     {
                         return Err(PresenceAuthorityRefused(
                             "stored presence of the current activation is missing",
@@ -4423,6 +4436,37 @@ mod tests {
         assert_eq!(
             next_seq, 2,
             "substituted/rogue envelopes must never poison beta watermark floor or disk watermark"
+        );
+
+        // E3d: pre-upgrade store (missing admitted_activation) with presence deleted + refresh()
+        // MUST backfill signed admitted_activation from Odin-signed correlation so rollback fails.
+        let world_e3d = TestWorld::new()?;
+        let svc_e3d = world_e3d.service("ghostlight", Vec::new(), false)?;
+        let inc_e3d = svc_e3d.incarnation()?;
+        let p5_e3d = svc_e3d.signed_presence(5, |_| {})?;
+        world_e3d.engine(NOW).admit_presence("ghostlight", &p5_e3d, NOW)?;
+        {
+            let s = SingleFileMessagePackBackingStore::new(&world_e3d.topology_path);
+            let before = s.pull_all_read_only_snapshot()?;
+            let after: Vec<_> = before
+                .iter()
+                .filter(|e| {
+                    e.r#type != TOPOLOGY_ADMITTED_ACTIVATION_TYPE
+                        && e.r#type != GameCultRuntimePresenceHealthRecord::TYPE
+                })
+                .cloned()
+                .collect();
+            ensure!(s.compare_exchange_snapshot(&before, &after)?);
+        }
+        world_e3d.engine(NOW + 1_000).refresh(&inc_e3d)?;
+        let p1_e3d = svc_e3d.signed_presence(1, |r| r.observed_at_unix_millis = NOW + 2_000)?;
+        let err_e3d = world_e3d
+            .engine(NOW + 2_000)
+            .admit_presence("ghostlight", &p1_e3d, NOW + 2_000)
+            .unwrap_err();
+        assert!(
+            err_e3d.downcast_ref::<PresenceAuthorityRefused>().is_some(),
+            "E3d: presence deletion + refresh on pre-upgrade store must backfill and refuse rollback, got: {err_e3d:#}"
         );
         Ok(())
     }
