@@ -403,15 +403,13 @@ pub fn read_regular_file_snapshot(path: &Path) -> Result<Option<Vec<CultCacheEnv
                             .find_map(|cause| cause.downcast_ref::<cultcache_rs::CultCacheStoreUnreadable>())
                     })
                 {
-                    let kind = unreadable.kind;
+                    let mut rewritten = unreadable.clone();
+                    rewritten.path = path.to_path_buf();
                     let detail = error
                         .source()
                         .map(|s| format!("{s:#}").replace(&fd_path, &path_str))
                         .unwrap_or_else(|| format!("{error:#}").replace(&fd_path, &path_str));
-                    anyhow::anyhow!(detail).context(cultcache_rs::CultCacheStoreUnreadable {
-                        path: path.to_path_buf(),
-                        kind,
-                    })
+                    anyhow::anyhow!(detail).context(rewritten)
                 } else if let Some(io_err) = error
                     .chain()
                     .find_map(|cause| cause.downcast_ref::<std::io::Error>())
