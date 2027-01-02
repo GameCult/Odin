@@ -680,27 +680,28 @@ impl CultCacheOdinTopologyStore {
     }
 
     fn observe_entries(&self, entries: &[CultCacheEnvelope]) {
-        // Count (type, key) multiplicity first so duplicate/ambiguous envelopes
-        // in a tampered snapshot can never poison `watermark_floor`.
+        // Count (type, key) multiplicity first; if ANY Odin watermark or
+        // correlation identity is duplicated in this snapshot, treat the
+        // snapshot as tampered/ambiguous and observe no floors from it.
         let mut counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
         for entry in entries {
-            *counts
-                .entry((entry.r#type.as_str(), entry.key.as_str()))
-                .or_insert(0) += 1;
+            if entry.r#type == TOPOLOGY_PUBLISHER_WATERMARK_TYPE
+                || entry.r#type == OdinRuntimeTopologyCorrelationRecord::TYPE
+            {
+                let count = counts
+                    .entry((entry.r#type.as_str(), entry.key.as_str()))
+                    .or_insert(0);
+                *count += 1;
+                if *count > 1 {
+                    return;
+                }
+            }
         }
         let mut floors = self
             .watermark_floor
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         for entry in entries {
-            if counts
-                .get(&(entry.r#type.as_str(), entry.key.as_str()))
-                .copied()
-                .unwrap_or(0)
-                != 1
-            {
-                continue;
-            }
             if entry.r#type == TOPOLOGY_PUBLISHER_WATERMARK_TYPE {
                 if let Ok(seq) = decode_publisher_watermark(&entry.key, entry)
                     && seq > 0
@@ -733,6 +734,23 @@ impl CultCacheOdinTopologyStore {
             let Some(entries) = read_regular_file_snapshot(&self.path)? else {
                 return Ok(0);
             };
+            // Fail closed on any duplicate correlation (type, key) before
+            // extracting legacy sequences or mutating watermarks on disk.
+            let mut corr_counts: BTreeMap<&str, usize> = BTreeMap::new();
+            for entry in &entries {
+                if entry.r#type == OdinRuntimeTopologyCorrelationRecord::TYPE {
+                    let count = corr_counts.entry(entry.key.as_str()).or_insert(0);
+                    *count += 1;
+                    if *count > 1 {
+                        bail!(
+                            "CultCache identity ({}, {}) is ambiguous: {} envelopes",
+                            entry.r#type,
+                            entry.key,
+                            *count
+                        );
+                    }
+                }
+            }
             let mut legacy_max: BTreeMap<String, u64> = BTreeMap::new();
             let mut retained = Vec::with_capacity(entries.len());
             let mut removed = 0usize;
@@ -783,7 +801,6 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
         let raw_snapshot = read_regular_file_snapshot(&self.path)?;
         let store_absent = raw_snapshot.is_none();
         let entries = raw_snapshot.unwrap_or_default();
-        self.observe_entries(&entries);
         let presence_key =
             presence_store_key(&query.incarnation, &query.provider_signer_identity_id);
         let presence = unique_envelope(
@@ -824,6 +841,7 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
             .transpose()?;
             dependency_correlations.insert(dependency.clone(), current);
         }
+        self.observe_entries(&entries);
         Ok(OdinStoreSnapshot {
             query,
             store_absent,
@@ -972,7 +990,6 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
     fn reserve_publisher_sequence(&self, target: &str, prior: u64) -> Result<u64> {
         for _ in 0..CAS_ATTEMPTS {
             let entries = read_regular_file_snapshot(&self.path)?.unwrap_or_default();
-            self.observe_entries(&entries);
             let current = unique_envelope(&entries, TOPOLOGY_PUBLISHER_WATERMARK_TYPE, target)?;
             let stored = current
                 .map(|envelope| decode_publisher_watermark(target, envelope))
@@ -1026,6 +1043,7 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
                 }],
                 &[replacement],
             )? {
+                self.observe_entries(&entries);
                 let mut floors = self
                     .watermark_floor
                     .lock()
@@ -1573,13 +1591,28 @@ where
             // Backfill signed TOPOLOGY_ADMITTED_ACTIVATION_TYPE even when
             // `authority == None` (e.g. boot before NTP sync or transiently
             // expired provider anchor) whenever an Odin-signed present=true
-            // correlation on disk proves an activation was previously admitted.
+            // correlation on disk proves an activation was previously admitted
+            // AND no verified admitted_activation record already exists on disk
+            // (never downgrade an already-recorded activation via an older
+            // replayed correlation).
+            let has_verified_admitted_activation = observed.admitted_activation.as_ref().is_some_and(
+                |a| {
+                    self.verify_admitted_activation(
+                        &presence_key,
+                        &expected_projection_sha256,
+                        a,
+                    )
+                    .is_ok()
+                },
+            );
             let backfill_activation = if let Some(auth) = authority.as_ref()
                 && (replacement_presence.is_some() || proves_current_activation_for_backfill)
             {
                 Some(auth.activation_sha256().to_string())
-            } else {
+            } else if !has_verified_admitted_activation {
                 self.signed_correlation_admitted_activation(&observed, &expected_projection_sha256)
+            } else {
+                None
             };
             let replacement_admitted_activation = if let Some(act_sha) = backfill_activation {
                 let already_recorded = observed.admitted_activation.as_ref().is_some_and(|a| {
