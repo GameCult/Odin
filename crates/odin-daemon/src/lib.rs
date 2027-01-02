@@ -59,6 +59,8 @@ const TOPOLOGY_PUBLISHER_WATERMARK_SCHEMA: &str = "odin.topology_publisher_water
 const TOPOLOGY_ADMITTED_ACTIVATION_TYPE: &str = "odin.topology_admitted_activation";
 const TOPOLOGY_ADMITTED_ACTIVATION_SCHEMA: &str = "odin.topology_admitted_activation.v1";
 const TOPOLOGY_ADMITTED_ACTIVATION_DOMAIN: &[u8] = b"odin.topology_admitted_activation.v1\0";
+const TOPOLOGY_ADMITTED_ACTIVATION_SET_SCHEMA: &str = "odin.topology_admitted_activation.v2";
+const TOPOLOGY_ADMITTED_ACTIVATION_SET_DOMAIN: &[u8] = b"odin.topology_admitted_activation.v2\0";
 
 #[derive(Clone, Copy, Debug)]
 pub struct AuthenticationPolicy {
@@ -594,6 +596,8 @@ pub struct StoredCorrelation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredAdmittedActivation {
     pub activation_sha256: String,
+    pub activations: BTreeSet<String>,
+    pub is_set_v2: bool,
     pub signer_identity_id: String,
     pub signature: Vec<u8>,
     pub stored_at: String,
@@ -990,6 +994,27 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
     fn reserve_publisher_sequence(&self, target: &str, prior: u64) -> Result<u64> {
         for _ in 0..CAS_ATTEMPTS {
             let entries = read_regular_file_snapshot(&self.path)?.unwrap_or_default();
+            // Fail closed on any duplicate Odin watermark or correlation
+            // (type, key) before reading sibling_max or mutating watermarks.
+            let mut id_counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+            for entry in &entries {
+                if entry.r#type == TOPOLOGY_PUBLISHER_WATERMARK_TYPE
+                    || entry.r#type == OdinRuntimeTopologyCorrelationRecord::TYPE
+                {
+                    let count = id_counts
+                        .entry((entry.r#type.as_str(), entry.key.as_str()))
+                        .or_insert(0);
+                    *count += 1;
+                    if *count > 1 {
+                        bail!(
+                            "CultCache identity ({}, {}) is ambiguous: {} envelopes",
+                            entry.r#type,
+                            entry.key,
+                            *count
+                        );
+                    }
+                }
+            }
             let current = unique_envelope(&entries, TOPOLOGY_PUBLISHER_WATERMARK_TYPE, target)?;
             let stored = current
                 .map(|envelope| decode_publisher_watermark(target, envelope))
@@ -1137,25 +1162,60 @@ fn admitted_activation_unsigned_payload(
     Ok(unsigned)
 }
 
+fn admitted_activation_set_unsigned_payload(
+    presence_key: &str,
+    expected_projection_sha256: &str,
+    activations: &[String],
+    signer_identity_id: &str,
+) -> Result<Vec<u8>> {
+    let mut unsigned = TOPOLOGY_ADMITTED_ACTIVATION_SET_DOMAIN.to_vec();
+    unsigned.extend_from_slice(&rmp_serde::to_vec(&(
+        TOPOLOGY_ADMITTED_ACTIVATION_SET_SCHEMA,
+        presence_key,
+        expected_projection_sha256,
+        activations,
+        signer_identity_id,
+    ))?);
+    Ok(unsigned)
+}
+
 fn admitted_activation_envelope(
     presence_key: &str,
     expected_projection_sha256: &str,
     admitted: &StoredAdmittedActivation,
 ) -> Result<CultCacheEnvelope> {
-    Ok(CultCacheEnvelope {
-        key: presence_key.into(),
-        r#type: TOPOLOGY_ADMITTED_ACTIVATION_TYPE.into(),
-        payload: rmp_serde::to_vec(&(
-            TOPOLOGY_ADMITTED_ACTIVATION_SCHEMA,
-            presence_key,
-            expected_projection_sha256,
-            admitted.activation_sha256.as_str(),
-            admitted.signer_identity_id.as_str(),
-            &admitted.signature,
-        ))?,
-        stored_at: admitted.stored_at.clone(),
-        schema_id: Some(TOPOLOGY_ADMITTED_ACTIVATION_SCHEMA.into()),
-    })
+    if admitted.is_set_v2 {
+        let sorted: Vec<&str> = admitted.activations.iter().map(String::as_str).collect();
+        Ok(CultCacheEnvelope {
+            key: presence_key.into(),
+            r#type: TOPOLOGY_ADMITTED_ACTIVATION_TYPE.into(),
+            payload: rmp_serde::to_vec(&(
+                TOPOLOGY_ADMITTED_ACTIVATION_SET_SCHEMA,
+                presence_key,
+                expected_projection_sha256,
+                &sorted,
+                admitted.signer_identity_id.as_str(),
+                &admitted.signature,
+            ))?,
+            stored_at: admitted.stored_at.clone(),
+            schema_id: Some(TOPOLOGY_ADMITTED_ACTIVATION_SET_SCHEMA.into()),
+        })
+    } else {
+        Ok(CultCacheEnvelope {
+            key: presence_key.into(),
+            r#type: TOPOLOGY_ADMITTED_ACTIVATION_TYPE.into(),
+            payload: rmp_serde::to_vec(&(
+                TOPOLOGY_ADMITTED_ACTIVATION_SCHEMA,
+                presence_key,
+                expected_projection_sha256,
+                admitted.activation_sha256.as_str(),
+                admitted.signer_identity_id.as_str(),
+                &admitted.signature,
+            ))?,
+            stored_at: admitted.stored_at.clone(),
+            schema_id: Some(TOPOLOGY_ADMITTED_ACTIVATION_SCHEMA.into()),
+        })
+    }
 }
 
 fn decode_admitted_activation_envelope(
@@ -1163,31 +1223,74 @@ fn decode_admitted_activation_envelope(
     presence_key: &str,
     expected_projection_sha256: &str,
 ) -> Result<StoredAdmittedActivation> {
-    ensure_schema(envelope, TOPOLOGY_ADMITTED_ACTIVATION_SCHEMA)?;
-    let (schema, stored_key, stored_expected, activation_sha256, signer_identity_id, signature): (
-        String,
-        String,
-        String,
-        String,
-        String,
-        Vec<u8>,
-    ) = decode_canonical(&envelope.payload, "Odin topology admitted activation")?;
-    ensure!(
-        schema == TOPOLOGY_ADMITTED_ACTIVATION_SCHEMA
-            && stored_key == presence_key
-            && stored_expected == expected_projection_sha256
-            && is_sha256_digest(&activation_sha256)
-            && !signer_identity_id.is_empty()
-            && signature.len() == 64,
-        "Odin topology admitted activation names another incarnation, invalid digest, or schema"
-    );
-    parse_rfc3339_millis(&envelope.stored_at)?;
-    Ok(StoredAdmittedActivation {
-        activation_sha256,
-        signer_identity_id,
-        signature,
-        stored_at: envelope.stored_at.clone(),
-    })
+    match envelope.schema_id.as_deref() {
+        Some(TOPOLOGY_ADMITTED_ACTIVATION_SCHEMA) => {
+            let (schema, stored_key, stored_expected, activation_sha256, signer_identity_id, signature): (
+                String,
+                String,
+                String,
+                String,
+                String,
+                Vec<u8>,
+            ) = decode_canonical(&envelope.payload, "Odin topology admitted activation")?;
+            ensure!(
+                schema == TOPOLOGY_ADMITTED_ACTIVATION_SCHEMA
+                    && stored_key == presence_key
+                    && stored_expected == expected_projection_sha256
+                    && is_sha256_digest(&activation_sha256)
+                    && !signer_identity_id.is_empty()
+                    && signature.len() == 64,
+                "Odin topology admitted activation names another incarnation, invalid digest, or schema"
+            );
+            parse_rfc3339_millis(&envelope.stored_at)?;
+            let mut activations = BTreeSet::new();
+            activations.insert(activation_sha256.clone());
+            Ok(StoredAdmittedActivation {
+                activation_sha256,
+                activations,
+                is_set_v2: false,
+                signer_identity_id,
+                signature,
+                stored_at: envelope.stored_at.clone(),
+            })
+        }
+        Some(TOPOLOGY_ADMITTED_ACTIVATION_SET_SCHEMA) => {
+            let (schema, stored_key, stored_expected, activations_vec, signer_identity_id, signature): (
+                String,
+                String,
+                String,
+                Vec<String>,
+                String,
+                Vec<u8>,
+            ) = decode_canonical(&envelope.payload, "Odin topology admitted activation set")?;
+            ensure!(
+                schema == TOPOLOGY_ADMITTED_ACTIVATION_SET_SCHEMA
+                    && stored_key == presence_key
+                    && stored_expected == expected_projection_sha256
+                    && !activations_vec.is_empty()
+                    && activations_vec.iter().all(|d| is_sha256_digest(d))
+                    && activations_vec.windows(2).all(|w| w[0] < w[1])
+                    && !signer_identity_id.is_empty()
+                    && signature.len() == 64,
+                "Odin topology admitted activation set names another incarnation, invalid digest, or schema"
+            );
+            parse_rfc3339_millis(&envelope.stored_at)?;
+            let activation_sha256 = activations_vec[0].clone();
+            let activations: BTreeSet<String> = activations_vec.into_iter().collect();
+            Ok(StoredAdmittedActivation {
+                activation_sha256,
+                activations,
+                is_set_v2: true,
+                signer_identity_id,
+                signature,
+                stored_at: envelope.stored_at.clone(),
+            })
+        }
+        other => bail!(
+            "Odin topology admitted activation has unexpected schema {:?}",
+            other
+        ),
+    }
 }
 
 /// Odin's own runtime presence cannot be admitted under the authority Idunn
@@ -1263,27 +1366,62 @@ where
             .is_some_and(|set| set.contains(activation_sha256))
     }
 
-    fn sign_admitted_activation(
+    fn in_process_admitted_activations(&self, presence_key: &str) -> BTreeSet<String> {
+        self.admitted_activations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(presence_key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn sign_admitted_activation_set(
         &self,
         presence_key: &str,
         expected_projection_sha256: &str,
-        activation_sha256: &str,
+        activations: &BTreeSet<String>,
         stored_at: &str,
     ) -> Result<StoredAdmittedActivation> {
+        ensure!(
+            !activations.is_empty(),
+            "cannot sign empty admitted activation set"
+        );
         let signer_identity_id = self.signer.identity_id().to_string();
-        let unsigned = admitted_activation_unsigned_payload(
-            presence_key,
-            expected_projection_sha256,
-            activation_sha256,
-            &signer_identity_id,
-        )?;
-        let signature = self.signer.sign_correlation(&unsigned)?;
-        Ok(StoredAdmittedActivation {
-            activation_sha256: activation_sha256.to_string(),
-            signer_identity_id,
-            signature,
-            stored_at: stored_at.to_string(),
-        })
+        if activations.len() == 1 {
+            let only = activations.iter().next().unwrap().clone();
+            let unsigned = admitted_activation_unsigned_payload(
+                presence_key,
+                expected_projection_sha256,
+                &only,
+                &signer_identity_id,
+            )?;
+            let signature = self.signer.sign_correlation(&unsigned)?;
+            Ok(StoredAdmittedActivation {
+                activation_sha256: only,
+                activations: activations.clone(),
+                is_set_v2: false,
+                signer_identity_id,
+                signature,
+                stored_at: stored_at.to_string(),
+            })
+        } else {
+            let sorted: Vec<String> = activations.iter().cloned().collect();
+            let unsigned = admitted_activation_set_unsigned_payload(
+                presence_key,
+                expected_projection_sha256,
+                &sorted,
+                &signer_identity_id,
+            )?;
+            let signature = self.signer.sign_correlation(&unsigned)?;
+            Ok(StoredAdmittedActivation {
+                activation_sha256: sorted[0].clone(),
+                activations: activations.clone(),
+                is_set_v2: true,
+                signer_identity_id,
+                signature,
+                stored_at: stored_at.to_string(),
+            })
+        }
     }
 
     fn verify_admitted_activation(
@@ -1296,12 +1434,22 @@ where
             admitted.signer_identity_id == self.signer.identity_id(),
             "Odin topology admitted activation signer identity does not match"
         );
-        let unsigned = admitted_activation_unsigned_payload(
-            presence_key,
-            expected_projection_sha256,
-            &admitted.activation_sha256,
-            &admitted.signer_identity_id,
-        )?;
+        let unsigned = if admitted.is_set_v2 {
+            let sorted: Vec<String> = admitted.activations.iter().cloned().collect();
+            admitted_activation_set_unsigned_payload(
+                presence_key,
+                expected_projection_sha256,
+                &sorted,
+                &admitted.signer_identity_id,
+            )?
+        } else {
+            admitted_activation_unsigned_payload(
+                presence_key,
+                expected_projection_sha256,
+                &admitted.activation_sha256,
+                &admitted.signer_identity_id,
+            )?
+        };
         verify_service_identity_signature_with_public_key::<
             OdinTopologyIdentity,
             OdinRuntimeTopologyCorrelationPurpose,
@@ -1315,6 +1463,31 @@ where
         )
         .context("Odin topology admitted activation signature is invalid")?;
         Ok(())
+    }
+
+    fn verify_stored_correlation_signature(&self, stored: &StoredCorrelation) -> bool {
+        let Ok((signed, unsigned)) =
+            OdinRuntimeTopologyCorrelationRecord::decode_canonical_signed_payload(
+                &stored.canonical_bytes,
+            )
+        else {
+            return false;
+        };
+        if signed.signer_identity_id != self.signer.identity_id() {
+            return false;
+        }
+        verify_service_identity_signature_with_public_key::<
+            OdinTopologyIdentity,
+            OdinRuntimeTopologyCorrelationPurpose,
+        >(
+            self.signer.public_key(),
+            &unsigned,
+            &ServiceIdentitySignature {
+                identity_id: signed.signer_identity_id,
+                signature: signed.signature,
+            },
+        )
+        .is_ok()
     }
 
     fn signed_correlation_admitted_activation(
@@ -1588,50 +1761,41 @@ where
                 signature: Vec::new(),
             };
             let stored_at = rfc3339_millis(now)?;
-            // Backfill signed TOPOLOGY_ADMITTED_ACTIVATION_TYPE even when
-            // `authority == None` (e.g. boot before NTP sync or transiently
-            // expired provider anchor) whenever an Odin-signed present=true
-            // correlation on disk proves an activation was previously admitted
-            // AND no verified admitted_activation record already exists on disk
-            // (never downgrade an already-recorded activation via an older
-            // replayed correlation).
-            let has_verified_admitted_activation = observed.admitted_activation.as_ref().is_some_and(
-                |a| {
-                    self.verify_admitted_activation(
-                        &presence_key,
-                        &expected_projection_sha256,
-                        a,
-                    )
-                    .is_ok()
-                },
-            );
-            let backfill_activation = if let Some(auth) = authority.as_ref()
+            // Build the monotone append-only union of all verified admitted
+            // activations (existing verified disk set, live in-process set,
+            // Odin-signed present=true correlation on disk, and current
+            // authority when proving/admitting). Neither an older replayed
+            // correlation nor an older replayed admitted_activation record can
+            // ever subtract an activation during authority == Some or None.
+            let mut target_activations = self.in_process_admitted_activations(&presence_key);
+            let verified_disk_activations = observed.admitted_activation.as_ref().and_then(|a| {
+                self.verify_admitted_activation(&presence_key, &expected_projection_sha256, a)
+                    .ok()
+                    .map(|()| &a.activations)
+            });
+            if let Some(disk_set) = verified_disk_activations {
+                target_activations.extend(disk_set.iter().cloned());
+            }
+            if let Some(corr_act) =
+                self.signed_correlation_admitted_activation(&observed, &expected_projection_sha256)
+            {
+                target_activations.insert(corr_act);
+            }
+            if let Some(auth) = authority.as_ref()
                 && (replacement_presence.is_some() || proves_current_activation_for_backfill)
             {
-                Some(auth.activation_sha256().to_string())
-            } else if !has_verified_admitted_activation {
-                self.signed_correlation_admitted_activation(&observed, &expected_projection_sha256)
-            } else {
-                None
-            };
-            let replacement_admitted_activation = if let Some(act_sha) = backfill_activation {
-                let already_recorded = observed.admitted_activation.as_ref().is_some_and(|a| {
-                    a.activation_sha256 == act_sha
-                        && self
-                            .verify_admitted_activation(
-                                &presence_key,
-                                &expected_projection_sha256,
-                                a,
-                            )
-                            .is_ok()
-                });
+                target_activations.insert(auth.activation_sha256().to_string());
+            }
+            let replacement_admitted_activation = if !target_activations.is_empty() {
+                let already_recorded =
+                    verified_disk_activations.is_some_and(|disk_set| *disk_set == target_activations);
                 if already_recorded {
                     None
                 } else {
-                    Some(self.sign_admitted_activation(
+                    Some(self.sign_admitted_activation_set(
                         &presence_key,
                         &expected_projection_sha256,
-                        &act_sha,
+                        &target_activations,
                         &stored_at,
                     )?)
                 }
@@ -1642,6 +1806,10 @@ where
                 && replacement_admitted_activation.is_none()
                 && let Some(prior) = &prior
                 && same_correlation_facts(prior, &correlation)
+                && observed
+                    .correlation
+                    .as_ref()
+                    .is_some_and(|stored| self.verify_stored_correlation_signature(stored))
             {
                 return Ok(observed
                     .correlation
@@ -1752,7 +1920,15 @@ where
                 &observed.query.incarnation.expected_sha256,
                 admitted,
             )?;
-            self.record_admitted_activation(&presence_key, &admitted.activation_sha256);
+            for act in &admitted.activations {
+                self.record_admitted_activation(&presence_key, act);
+            }
+        }
+        if let Some(corr_act) = self.signed_correlation_admitted_activation(
+            observed,
+            &observed.query.incarnation.expected_sha256,
+        ) {
+            self.record_admitted_activation(&presence_key, &corr_act);
         }
         let Some(authority) = authority else {
             if incoming.is_some() {
@@ -1776,7 +1952,7 @@ where
         let disk_admitted_activation_proves_current = observed
             .admitted_activation
             .as_ref()
-            .is_some_and(|admitted| admitted.activation_sha256 == authority.activation_sha256());
+            .is_some_and(|admitted| admitted.activations.contains(authority.activation_sha256()));
         let admitted_activation_proves_current = disk_admitted_activation_proves_current
             || self.has_in_process_admitted_activation(&presence_key, authority.activation_sha256());
         let selected = if let Some((bytes, received_at)) = incoming {
