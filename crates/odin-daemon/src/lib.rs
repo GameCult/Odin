@@ -79,12 +79,12 @@ pub struct SystemClock;
 
 impl Clock for SystemClock {
     fn now_unix_millis(&self) -> Result<u64> {
-        Ok(SystemTime::now()
+        SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .context("system clock predates the Unix epoch")?
             .as_millis()
             .try_into()
-            .context("system clock does not fit the topology timestamp")?)
+            .context("system clock does not fit the topology timestamp")
     }
 }
 
@@ -183,6 +183,19 @@ pub struct CultCacheIdunnProjectionSource {
     path: PathBuf,
 }
 
+/// Outcome of looking up one incarnation from a single snapshot read of
+/// Idunn's projection file, avoiding a second filesystem check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProjectionLookup {
+    /// The projection file did not exist (`ErrorKind::NotFound`) during the read.
+    FileAbsent,
+    /// The projection file was read and parsed, and does not project the
+    /// requested incarnation.
+    IncarnationAbsent,
+    /// The projection file projected the requested incarnation.
+    Present(Box<IdunnRuntimeProjection>),
+}
+
 impl CultCacheIdunnProjectionSource {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
@@ -190,6 +203,25 @@ impl CultCacheIdunnProjectionSource {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Look up one incarnation in a single snapshot read, distinguishing a
+    /// missing projection file from a present file that omits the incarnation.
+    pub fn lookup_projection(&self, incarnation: &IncarnationRef) -> Result<ProjectionLookup> {
+        let Some(entries) = self.entries()? else {
+            return Ok(ProjectionLookup::FileAbsent);
+        };
+        let Some(envelope) = unique_envelope(
+            &entries,
+            IdunnExpectedIncarnationRecord::TYPE,
+            &incarnation.key(),
+        )?
+        else {
+            return Ok(ProjectionLookup::IncarnationAbsent);
+        };
+        let anchor = provider_anchor(&entries, &incarnation.target)?;
+        assemble_projection(&entries, anchor, envelope, incarnation)
+            .map(|projection| ProjectionLookup::Present(Box::new(projection)))
     }
 }
 
@@ -229,19 +261,10 @@ impl IdunnProjectionSource for CultCacheIdunnProjectionSource {
     /// record under another incarnation's key is that incarnation's fault, and
     /// never makes this one unreadable.
     fn projection(&self, incarnation: &IncarnationRef) -> Result<Option<IdunnRuntimeProjection>> {
-        let Some(entries) = self.entries()? else {
-            return Ok(None);
-        };
-        let Some(envelope) = unique_envelope(
-            &entries,
-            IdunnExpectedIncarnationRecord::TYPE,
-            &incarnation.key(),
-        )?
-        else {
-            return Ok(None);
-        };
-        let anchor = provider_anchor(&entries, &incarnation.target)?;
-        assemble_projection(&entries, anchor, envelope, incarnation).map(Some)
+        match self.lookup_projection(incarnation)? {
+            ProjectionLookup::FileAbsent | ProjectionLookup::IncarnationAbsent => Ok(None),
+            ProjectionLookup::Present(projection) => Ok(Some(*projection)),
+        }
     }
 }
 
@@ -680,7 +703,8 @@ fn publisher_watermark_envelope(
 
 fn decode_publisher_watermark(target: &str, payload: &[u8]) -> Result<u64> {
     let (schema, stored_target, sequence): (String, String, u64) =
-        rmp_serde::from_slice(payload).context("decoding Odin topology publisher watermark")?;
+        cultcache_rs::decode_payload(payload)
+            .context("decoding Odin topology publisher watermark")?;
     ensure!(
         schema == TOPOLOGY_PUBLISHER_WATERMARK_SCHEMA && stored_target == target,
         "Odin topology publisher watermark names another target or schema"
@@ -806,18 +830,26 @@ where
         {
             bail!("the clock ({now}) precedes the provider trust anchor's binding; retrying");
         }
+        let expected_projection_sha256 = projection.expected.canonical_sha256()?;
         let (lease_sha256, lease_disagreement) = classify_current_lease(&projection)?;
         let query = OdinStoreQuery {
-            incarnation: IncarnationRef::of(&projection.expected)?,
+            incarnation: IncarnationRef::new(
+                projection.expected.target.clone(),
+                expected_projection_sha256.clone(),
+            ),
             provider_signer_identity_id: projection.expected.expected_signer_identity_id.clone(),
             dependencies: managed_dependency_incarnations(&projection.expected.dependencies),
         };
 
         for _ in 0..CAS_ATTEMPTS {
             let observed = self.store.read(query.clone())?;
-            let admitted = self.select_presence(&observed, incoming, authority.as_ref())?;
-            let dependencies =
-                self.dependency_evidence(&projection.expected.dependencies, &observed, now)?;
+            let admitted = self.select_presence(&observed, incoming, authority.as_ref(), now)?;
+            let dependencies = self.dependency_evidence(
+                &projection.expected.dependencies,
+                &expected_projection_sha256,
+                &observed,
+                now,
+            )?;
             let (presence, mut disagreements, replacement_presence) = match admitted {
                 SelectedPresence::None => (None, projection_disagreements.clone(), None),
                 SelectedPresence::Stale(stored) => {
@@ -831,6 +863,19 @@ where
                             .map(IdunnRuntimeActivationRecord::canonical_sha256)
                             .transpose()?,
                         observed: Some(record.activation_witness_sha256),
+                    });
+                    (None, disagreements, None)
+                }
+                SelectedPresence::Expired(stored) => {
+                    let record = decode_presence(&stored.canonical_bytes)?;
+                    let mut disagreements = projection_disagreements.clone();
+                    disagreements.push(OdinTopologyDisagreement {
+                        code: "stored-presence-expired".into(),
+                        expected: Some(format!(
+                            "max-age-ms:{}",
+                            self.policy.presence_maximum_age_millis
+                        )),
+                        observed: Some(format!("observed-at:{}", record.observed_at_unix_millis)),
                     });
                     (None, disagreements, None)
                 }
@@ -936,11 +981,24 @@ where
                     .context("decoded prior correlation disappeared")?
                     .canonical_bytes);
             }
-            // Reserved only after the dedupe: a refresh that observes nothing
-            // new must not burn a sequence or fsync the store. Reserved from a
-            // mark that survives withdrawal, not derived from the stored
-            // correlation, so a withdrawn correlation does not take the count
-            // with it. See TOPOLOGY_PUBLISHER_WATERMARK_SCHEMA.
+            // Validate correlation shape and Expected bindings BEFORE reserving
+            // a publisher sequence so a contract rejection can never burn a
+            // watermark or fsync the store in a refresh loop.
+            {
+                let mut preview = correlation.clone();
+                preview.publisher_sequence = prior
+                    .as_ref()
+                    .map_or(1, |record| record.publisher_sequence.saturating_add(1).max(1));
+                preview.unsigned_signature_payload()?;
+                preview.signature = vec![0; 64];
+                preview.validate_against_expected(&projection.expected, lease_sha256.as_deref())?;
+            }
+            // Reserved only after the dedupe and shape validation: a refresh
+            // that observes nothing new or would fail validation must not burn
+            // a sequence or fsync the store. Reserved from a mark that survives
+            // withdrawal, not derived from the stored correlation, so a
+            // withdrawn correlation does not take the count with it. See
+            // TOPOLOGY_PUBLISHER_WATERMARK_SCHEMA.
             correlation.publisher_sequence = self.store.reserve_publisher_sequence(
                 &observed.query.incarnation.target,
                 prior.as_ref().map_or(0, |record| record.publisher_sequence),
@@ -998,6 +1056,7 @@ where
         observed: &OdinStoreSnapshot,
         incoming: Option<(&[u8], u64)>,
         authority: Option<&cultnet_rs::VerifiedRuntimeAuthority>,
+        now: u64,
     ) -> Result<SelectedPresence> {
         let Some(authority) = authority else {
             if incoming.is_some() {
@@ -1024,8 +1083,17 @@ where
                     authority,
                     self.presence_context(stored_presence.trusted_received_at_unix_millis),
                 )?;
+                authenticate_runtime_presence_claim(
+                    &stored_presence.canonical_bytes,
+                    authority,
+                    self.presence_context(now),
+                )
+                .context("replayed runtime presence has expired")?;
                 return Ok(SelectedPresence::Current {
-                    correlation: correlate_runtime_presence_claim(stored_claim, authority)?,
+                    correlation: Box::new(correlate_runtime_presence_claim(
+                        stored_claim,
+                        authority,
+                    )?),
                     replacement: None,
                 });
             }
@@ -1093,7 +1161,14 @@ where
                 authority,
                 self.presence_context(stored.trusted_received_at_unix_millis),
             ) {
-                Ok(claim) => Some((claim, None)),
+                Ok(_) => match authenticate_runtime_presence_claim(
+                    &stored.canonical_bytes,
+                    authority,
+                    self.presence_context(now),
+                ) {
+                    Ok(claim) => Some((claim, None)),
+                    Err(_) => return Ok(SelectedPresence::Expired(stored.clone())),
+                },
                 Err(error) => {
                     // A stored presence that no longer authenticates is a
                     // disagreement about that one incarnation, never a reason
@@ -1104,7 +1179,9 @@ where
                     let prior_matches_current =
                         observed.correlation.as_ref().is_some_and(|value| {
                             decode_correlation(&value.canonical_bytes).is_ok_and(|record| {
-                                record.expected_projection_sha256 == authority.expected_sha256()
+                                record.present
+                                    && record.expected_projection_sha256
+                                        == authority.expected_sha256()
                                     && record.current_activation_sha256.as_deref()
                                         == Some(authority.activation_sha256())
                             })
@@ -1123,7 +1200,7 @@ where
         };
         match selected {
             Some((claim, replacement)) => Ok(SelectedPresence::Current {
-                correlation: correlate_runtime_presence_claim(claim, authority)?,
+                correlation: Box::new(correlate_runtime_presence_claim(claim, authority)?),
                 replacement,
             }),
             None => Ok(SelectedPresence::None),
@@ -1133,6 +1210,7 @@ where
     fn dependency_evidence(
         &self,
         requirements: &[IdunnExpectedDependency],
+        expected_projection_sha256: &str,
         observed: &OdinStoreSnapshot,
         now: u64,
     ) -> Result<Vec<OdinRuntimeDependencyEvidence>> {
@@ -1154,6 +1232,26 @@ where
                     provider_evidence_sha256: None,
                     ready: false,
                 };
+                if requirement.kind == "external-operator-binding" {
+                    // An external-operator-binding provider is admitted by the
+                    // operator directly in Idunn's Expected projection rather
+                    // than observed as a managed incarnation. When the binding
+                    // names a provider and endpoint, the Expected projection's
+                    // own digest is the authority evidence attesting it so the
+                    // correlation satisfies CultNet's Ready dependency contract.
+                    if requirement.provider_authority.as_deref()
+                        == Some("external-operator-binding")
+                        && requirement.provider_id.is_some()
+                        && requirement.provider_expected_projection_sha256.is_none()
+                        && requirement.provider_endpoint.is_some()
+                    {
+                        evidence.observed_capacity = Some(requirement.minimum_capacity);
+                        evidence.provider_evidence_sha256 =
+                            Some(expected_projection_sha256.to_owned());
+                        evidence.ready = true;
+                    }
+                    return Ok(evidence);
+                }
                 let Some(provider_id) = requirement.provider_id.as_deref() else {
                     return Ok(evidence);
                 };
@@ -1167,12 +1265,14 @@ where
                 };
                 let provider_incarnation =
                     IncarnationRef::new(provider_id, provider_expected_sha256);
-                let Some(provider_projection) =
-                    self.projections.projection(&provider_incarnation)?
+                let Ok(Some(provider_projection)) =
+                    self.projections.projection(&provider_incarnation)
                 else {
                     return Ok(evidence);
                 };
-                provider_projection.validate()?;
+                if provider_projection.validate().is_err() {
+                    return Ok(evidence);
+                }
                 if let Some(endpoint) = requirement.provider_endpoint.as_deref()
                     && provider_projection
                         .expected
@@ -1183,9 +1283,9 @@ where
                 {
                     return Ok(evidence);
                 }
-                let (provider_authority, authority_disagreements) =
-                    classify_runtime_authority(&provider_projection, &self.idunn_anchor, now)?;
-                let Some(provider_authority) = provider_authority else {
+                let Ok((Some(provider_authority), authority_disagreements)) =
+                    classify_runtime_authority(&provider_projection, &self.idunn_anchor, now)
+                else {
                     return Ok(evidence);
                 };
                 if !authority_disagreements.is_empty() {
@@ -1198,7 +1298,10 @@ where
                 else {
                     return Ok(evidence);
                 };
-                let (current_lease_sha256, _) = classify_current_lease(&provider_projection)?;
+                let Ok((current_lease_sha256, _)) = classify_current_lease(&provider_projection)
+                else {
+                    return Ok(evidence);
+                };
                 let Ok(authenticated) = authenticate_odin_runtime_topology_correlation(
                     &stored.canonical_bytes,
                     &provider_authority,
@@ -1248,8 +1351,9 @@ where
 enum SelectedPresence {
     None,
     Stale(AdmittedPresence),
+    Expired(AdmittedPresence),
     Current {
-        correlation: cultnet_rs::RuntimePresenceCorrelation,
+        correlation: Box<cultnet_rs::RuntimePresenceCorrelation>,
         replacement: Option<AdmittedPresence>,
     },
 }
@@ -1315,13 +1419,13 @@ fn managed_dependency_incarnations(
         .collect()
 }
 
-/// Whether one dependency lets its dependent be Ready. An optional dependency
-/// never blocks. An external-operator-binding provider is one Idunn admitted
-/// from the operator's binding: Odin has no incarnation to observe and so can
-/// never sign evidence for it, and its own evidence stays `ready: false`. The
-/// dependent checks that provider itself at use, so Odin does not gate on it.
+/// Whether one dependency lets its dependent be Ready. Matches CultNet's
+/// `OdinRuntimeTopologyCorrelationRecord::validate_shape` invariant: only an
+/// optional dependency may be `ready: false` on a Ready correlation. Bound
+/// `external-operator-binding` dependencies are marked `ready: true` with
+/// Expected-projection evidence in `dependency_evidence`.
 fn dependency_permits_ready(kind: &str, ready: bool) -> bool {
-    matches!(kind, "optional" | "external-operator-binding") || ready
+    kind == "optional" || ready
 }
 
 const PROVIDER_ANCHOR_TIME_CODE: &str = "provider-trust-anchor-time";
@@ -1567,11 +1671,31 @@ fn ensure_schema(envelope: &CultCacheEnvelope, schema: &str) -> Result<()> {
     Ok(())
 }
 
+const RUNTIME_PRESENCE_FIELD_COUNT: usize = 24;
+
+fn messagepack_array_len(payload: &[u8]) -> Option<usize> {
+    match *payload.first()? {
+        marker @ 0x90..=0x9f => Some(usize::from(marker & 0x0f)),
+        0xdc => Some(usize::from(u16::from_be_bytes([
+            *payload.get(1)?,
+            *payload.get(2)?,
+        ]))),
+        0xdd => usize::try_from(u32::from_be_bytes([
+            *payload.get(1)?,
+            *payload.get(2)?,
+            *payload.get(3)?,
+            *payload.get(4)?,
+        ]))
+        .ok(),
+        _ => None,
+    }
+}
+
 fn decode_canonical<T>(bytes: &[u8], label: &str) -> Result<T>
 where
     T: serde::de::DeserializeOwned + serde::Serialize,
 {
-    let value = rmp_serde::from_slice(bytes).with_context(|| format!("decoding {label}"))?;
+    let value = cultcache_rs::decode_payload(bytes).with_context(|| format!("decoding {label}"))?;
     ensure!(
         rmp_serde::to_vec(&value)? == bytes,
         "{label} is not canonical positional MessagePack"
@@ -1579,7 +1703,13 @@ where
     Ok(value)
 }
 
-fn decode_presence(bytes: &[u8]) -> Result<GameCultRuntimePresenceHealthRecord> {
+/// Decode and validate a canonical 24-field runtime presence payload with
+/// bounded MessagePack arity and nesting depth guards before deserialization.
+pub fn decode_presence(bytes: &[u8]) -> Result<GameCultRuntimePresenceHealthRecord> {
+    ensure!(
+        messagepack_array_len(bytes) == Some(RUNTIME_PRESENCE_FIELD_COUNT),
+        "runtime presence payload is not the 24-field positional contract"
+    );
     let record: GameCultRuntimePresenceHealthRecord = decode_canonical(bytes, "runtime presence")?;
     record.validate()?;
     Ok(record)
@@ -2739,7 +2869,7 @@ mod tests {
         })?;
 
         let error = engine
-            .select_presence(&snapshot, Some((&claim, later)), authority.as_ref())
+            .select_presence(&snapshot, Some((&claim, later)), authority.as_ref(), later)
             .err()
             .context("a same-activation presence that fails authentication was ignored")?;
         assert!(
@@ -2763,7 +2893,7 @@ mod tests {
         let claim = service.signed_presence(1, |_| {})?;
 
         let selected =
-            engine.select_presence(&snapshot, Some((&claim, NOW)), authority.as_ref())?;
+            engine.select_presence(&snapshot, Some((&claim, NOW)), authority.as_ref(), NOW)?;
         assert!(matches!(
             selected,
             SelectedPresence::Current {
@@ -2906,13 +3036,272 @@ mod tests {
     }
 
     #[test]
-    fn only_managed_dependencies_without_evidence_block_readiness() {
+    fn only_optional_or_ready_dependencies_permit_readiness() {
         assert!(!dependency_permits_ready("required", false));
         assert!(!dependency_permits_ready("shared-infrastructure", false));
         assert!(!dependency_permits_ready("private", false));
+        assert!(!dependency_permits_ready("external-operator-binding", false));
         assert!(dependency_permits_ready("required", true));
         assert!(dependency_permits_ready("optional", false));
-        assert!(dependency_permits_ready("external-operator-binding", false));
+        assert!(dependency_permits_ready("external-operator-binding", true));
+    }
+
+    #[test]
+    fn stale_stored_presence_ages_out_on_refresh_even_when_dependency_heartbeats() -> Result<()> {
+        let world = TestWorld::new()?;
+        let provider = world.service("provider", Vec::new(), false)?;
+        let provider_expected_sha256 = provider.projection.expected.canonical_sha256()?;
+        let provider_endpoint = provider
+            .projection
+            .expected
+            .route
+            .as_ref()
+            .unwrap()
+            .stable_endpoint
+            .clone();
+        let requirement = IdunnExpectedDependency {
+            kind: "required".into(),
+            capability: "data".into(),
+            schema: "data.v1".into(),
+            compatibility: "v1".into(),
+            minimum_capacity: 1,
+            startup: "before-promotion".into(),
+            provider_id: Some("provider".into()),
+            provider_authority: Some("managed-incarnation".into()),
+            provider_expected_projection_sha256: Some(provider_expected_sha256),
+            provider_endpoint: Some(provider_endpoint),
+        };
+        let consumer = world.service("consumer", vec![requirement], false)?;
+
+        let provider_p1 = provider.signed_presence(1, |_| {})?;
+        let consumer_p1 = consumer.signed_presence(1, |_| {})?;
+        world
+            .engine(NOW)
+            .admit_presence("provider", &provider_p1, NOW)?;
+        let ready = decode_signed(&world.engine(NOW).admit_presence(
+            "consumer",
+            &consumer_p1,
+            NOW,
+        )?)?;
+        assert!(ready.present && ready.ready);
+        assert_eq!(ready.publisher_sequence, 1);
+
+        // Advance well past presence_maximum_age_millis (30_000 ms). The
+        // dependency heartbeats fresh, changing its correlation hash, while the
+        // consumer died and sent no new presence.
+        let later = NOW + 60_000;
+        let provider_p2 = provider.signed_presence(2, |record| {
+            record.observed_at_unix_millis = later - 10;
+        })?;
+        world
+            .engine(later)
+            .admit_presence("provider", &provider_p2, later)?;
+
+        let expired = decode_signed(
+            &world
+                .engine(later)
+                .refresh(&consumer.incarnation()?)?
+                .unwrap(),
+        )?;
+        assert!(
+            !expired.present && !expired.ready,
+            "dead provider must not be re-certified present/ready: {expired:?}"
+        );
+        assert!(expired.signed_presence_sha256.is_none());
+        assert!(
+            expired
+                .disagreements
+                .iter()
+                .any(|value| value.code == "stored-presence-expired"),
+            "{:?}",
+            expired.disagreements
+        );
+        assert_eq!(expired.publisher_sequence, 2);
+
+        // Subsequent refreshes while still dead must not burn watermarks.
+        for offset in [250, 500, 1_000] {
+            let steady = decode_signed(
+                &world
+                    .engine(later + offset)
+                    .refresh(&consumer.incarnation()?)?
+                    .unwrap(),
+            )?;
+            assert!(!steady.present && !steady.ready);
+            assert_eq!(steady.publisher_sequence, 2);
+        }
+
+        // Replaying the dead provider's exact old presence bytes after expiry
+        // must also be rejected rather than reviving it.
+        assert!(
+            world
+                .engine(later)
+                .admit_presence("consumer", &consumer_p1, later)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bound_external_operator_dependency_reconciles_ready_without_burning_watermarks()
+    -> Result<()> {
+        let world = TestWorld::new()?;
+        let external = IdunnExpectedDependency {
+            kind: "external-operator-binding".into(),
+            capability: "heimdall.command_boundary".into(),
+            schema: "heimdall.command_boundary.v1".into(),
+            compatibility: "v1".into(),
+            minimum_capacity: 1,
+            startup: "before-promotion".into(),
+            provider_id: Some("heimdall".into()),
+            provider_authority: Some("external-operator-binding".into()),
+            provider_expected_projection_sha256: None,
+            provider_endpoint: Some("rudp://10.77.0.1:17874".into()),
+        };
+        let consumer = world.service("ghostlight", vec![external], false)?;
+        let presence = consumer.signed_presence(1, |_| {})?;
+        let engine = world.engine(NOW);
+
+        let bytes = engine.admit_presence("ghostlight", &presence, NOW)?;
+        let record = decode_signed(&bytes)?;
+        assert!(record.present && record.ready);
+        assert_eq!(record.dependencies.len(), 1);
+        assert!(record.dependencies[0].ready);
+        assert_eq!(record.dependencies[0].observed_capacity, Some(1));
+        assert_eq!(
+            record.dependencies[0].provider_evidence_sha256.as_deref(),
+            Some(consumer.incarnation()?.expected_sha256.as_str())
+        );
+        assert_eq!(record.publisher_sequence, 1);
+
+        // Subsequent refreshes must dedupe and burn zero watermarks.
+        for _ in 0..3 {
+            let idle = decode_signed(&engine.refresh(&consumer.incarnation()?)?.unwrap())?;
+            assert!(idle.present && idle.ready);
+            assert_eq!(idle.publisher_sequence, 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unbound_external_operator_dependency_stays_not_ready_without_error_or_watermark_burn()
+    -> Result<()> {
+        let world = TestWorld::new()?;
+        let external = IdunnExpectedDependency {
+            kind: "external-operator-binding".into(),
+            capability: "heimdall.command_boundary".into(),
+            schema: "heimdall.command_boundary.v1".into(),
+            compatibility: "v1".into(),
+            minimum_capacity: 1,
+            startup: "before-promotion".into(),
+            provider_id: None,
+            provider_authority: None,
+            provider_expected_projection_sha256: None,
+            provider_endpoint: None,
+        };
+        let consumer = world.service("ghostlight", vec![external], false)?;
+        let presence = consumer.signed_presence(1, |_| {})?;
+        let engine = world.engine(NOW);
+
+        let record = decode_signed(&engine.admit_presence("ghostlight", &presence, NOW)?)?;
+        assert!(record.present);
+        assert!(!record.ready);
+        assert!(!record.dependencies[0].ready);
+        assert_eq!(record.publisher_sequence, 1);
+
+        let idle = decode_signed(&engine.refresh(&consumer.incarnation()?)?.unwrap())?;
+        assert_eq!(idle.publisher_sequence, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_optional_provider_projection_degrades_evidence_without_aborting_dependent()
+    -> Result<()> {
+        let world = TestWorld::new()?;
+        let provider = world.service("provider", Vec::new(), false)?;
+        let provider_expected_sha256 = provider.projection.expected.canonical_sha256()?;
+        let provider_endpoint = provider
+            .projection
+            .expected
+            .route
+            .as_ref()
+            .unwrap()
+            .stable_endpoint
+            .clone();
+        let optional_dep = IdunnExpectedDependency {
+            kind: "optional".into(),
+            capability: "data".into(),
+            schema: "data.v1".into(),
+            compatibility: "v1".into(),
+            minimum_capacity: 1,
+            startup: "before-promotion".into(),
+            provider_id: Some("provider".into()),
+            provider_authority: Some("managed-incarnation".into()),
+            provider_expected_projection_sha256: Some(provider_expected_sha256),
+            provider_endpoint: Some(provider_endpoint),
+        };
+        let consumer = world.service("consumer", vec![optional_dep], false)?;
+
+        // Corrupt the optional provider's projection payload so decoding it fails.
+        let store = SingleFileMessagePackBackingStore::new(&world.projection_path);
+        let current = store.pull_all_read_only_snapshot()?;
+        let provider_key = provider.incarnation()?.key();
+        let tampered: Vec<_> = current
+            .iter()
+            .cloned()
+            .map(|mut entry| {
+                if entry.key == provider_key && entry.r#type == IdunnExpectedIncarnationRecord::TYPE
+                {
+                    entry.payload = vec![0xc1, 0x00];
+                }
+                entry
+            })
+            .collect();
+        ensure!(store.compare_exchange_snapshot(&current, &tampered)?);
+
+        let consumer_presence = consumer.signed_presence(1, |_| {})?;
+        let record = decode_signed(&world.engine(NOW).admit_presence(
+            "consumer",
+            &consumer_presence,
+            NOW,
+        )?)?;
+        assert!(record.present && record.ready);
+        assert!(!record.dependencies[0].ready);
+        assert!(record.dependencies[0].provider_evidence_sha256.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn decode_presence_rejects_oversized_arity_and_deeply_nested_payloads() {
+        // 25-element MessagePack array whose 25th element is nested 1,000 levels
+        // deep: must be rejected by the arity/depth guards without stack overflow.
+        let mut payload = vec![0xdc, 0x00, 25];
+        payload.extend(std::iter::repeat_n(0xc0, 24));
+        payload.extend(std::iter::repeat_n(0x91, 1_000));
+        payload.push(0xc0);
+        assert!(decode_presence(&payload).is_err());
+
+        // 24-element MessagePack array with deeply nested 24th element: caught
+        // by cultcache_rs::check_payload_depth before serde descends.
+        let mut deep_24 = vec![0xdc, 0x00, 24];
+        deep_24.extend(std::iter::repeat_n(0xc0, 23));
+        deep_24.extend(std::iter::repeat_n(0x91, 1_000));
+        deep_24.push(0xc0);
+        assert!(decode_presence(&deep_24).is_err());
+    }
+
+    #[test]
+    fn shape_validation_failure_never_burns_publisher_watermark() -> Result<()> {
+        let world = TestWorld::new()?;
+        let service = world.service("ghostlight", Vec::new(), false)?;
+        // `now = 0` produces a correlation with `observed_at_unix_millis == 0`,
+        // which fails `validate_shape`. Pre-reserve validation must reject it
+        // BEFORE `reserve_publisher_sequence` touches the store.
+        assert!(world.engine(0).refresh(&service.incarnation()?).is_err());
+        assert!(
+            read_regular_file_snapshot(&world.topology_path)?.is_none(),
+            "failed correlation shape validation must not create or advance a watermark"
+        );
+        Ok(())
     }
 
     #[test]
