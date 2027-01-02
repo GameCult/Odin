@@ -51,6 +51,14 @@ const CAS_ATTEMPTS: usize = 8;
 const TOPOLOGY_PUBLISHER_WATERMARK_TYPE: &str = "odin.topology_publisher_watermark";
 const TOPOLOGY_PUBLISHER_WATERMARK_SCHEMA: &str = "odin.topology_publisher_watermark.v1";
 
+/// Odin's durable admitted-activation provenance for one incarnation's stored
+/// presence record. Written atomically alongside each admitted presence and
+/// preserved across `Stale`/`Expired` refreshes and correlation withdrawal so
+/// tampering a stored presence can never clear current-activation provenance
+/// and roll back `publisher_sequence`.
+const TOPOLOGY_ADMITTED_ACTIVATION_TYPE: &str = "odin.topology_admitted_activation";
+const TOPOLOGY_ADMITTED_ACTIVATION_SCHEMA: &str = "odin.topology_admitted_activation.v1";
+
 #[derive(Clone, Copy, Debug)]
 pub struct AuthenticationPolicy {
     pub presence_maximum_age_millis: u64,
@@ -583,6 +591,12 @@ pub struct StoredCorrelation {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredAdmittedActivation {
+    pub activation_sha256: String,
+    pub stored_at: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OdinStoreQuery {
     pub incarnation: IncarnationRef,
     pub provider_signer_identity_id: String,
@@ -593,6 +607,7 @@ pub struct OdinStoreQuery {
 pub struct OdinStoreSnapshot {
     pub query: OdinStoreQuery,
     pub presence: Option<AdmittedPresence>,
+    pub admitted_activation: Option<StoredAdmittedActivation>,
     pub correlation: Option<StoredCorrelation>,
     pub dependency_correlations: BTreeMap<IncarnationRef, Option<StoredCorrelation>>,
 }
@@ -604,6 +619,7 @@ pub trait OdinTopologyStore {
         &self,
         observed: &OdinStoreSnapshot,
         replacement_presence: Option<&AdmittedPresence>,
+        replacement_admitted_activation: Option<&StoredAdmittedActivation>,
         replacement_correlation: &StoredCorrelation,
     ) -> Result<bool>;
 
@@ -663,7 +679,7 @@ impl CultCacheOdinTopologyStore {
             .unwrap_or_else(|e| e.into_inner());
         for entry in entries {
             if entry.r#type == TOPOLOGY_PUBLISHER_WATERMARK_TYPE {
-                if let Ok(seq) = decode_publisher_watermark(&entry.key, &entry.payload)
+                if let Ok(seq) = decode_publisher_watermark(&entry.key, entry)
                     && seq > 0
                 {
                     floors
@@ -747,6 +763,19 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
         )?
         .map(decode_presence_envelope)
         .transpose()?;
+        let admitted_activation = unique_envelope(
+            &entries,
+            TOPOLOGY_ADMITTED_ACTIVATION_TYPE,
+            &presence_key,
+        )?
+        .map(|envelope| {
+            decode_admitted_activation_envelope(
+                envelope,
+                &presence_key,
+                &query.incarnation.expected_projection_sha256,
+            )
+        })
+        .transpose()?;
         let correlation = unique_envelope(
             &entries,
             OdinRuntimeTopologyCorrelationRecord::TYPE,
@@ -768,6 +797,7 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
         Ok(OdinStoreSnapshot {
             query,
             presence,
+            admitted_activation,
             correlation,
             dependency_correlations,
         })
@@ -777,6 +807,7 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
         &self,
         observed: &OdinStoreSnapshot,
         replacement_presence: Option<&AdmittedPresence>,
+        replacement_admitted_activation: Option<&StoredAdmittedActivation>,
         replacement_correlation: &StoredCorrelation,
     ) -> Result<bool> {
         let presence_key = presence_store_key(
@@ -794,6 +825,24 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
                     .presence
                     .as_ref()
                     .map(|presence| presence_envelope(&presence_key, presence)),
+            },
+        )?;
+        insert_condition(
+            &mut conditions,
+            CultCacheExpectedEnvelope {
+                key: presence_key.clone(),
+                r#type: TOPOLOGY_ADMITTED_ACTIVATION_TYPE.into(),
+                current: observed
+                    .admitted_activation
+                    .as_ref()
+                    .map(|admitted| {
+                        admitted_activation_envelope(
+                            &presence_key,
+                            &observed.query.incarnation.expected_projection_sha256,
+                            admitted,
+                        )
+                    })
+                    .transpose()?,
             },
         )?;
         insert_condition(
@@ -827,6 +876,13 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
         if let Some(presence) = replacement_presence {
             replacements.push(presence_envelope(&presence_key, presence));
         }
+        if let Some(admitted) = replacement_admitted_activation {
+            replacements.push(admitted_activation_envelope(
+                &presence_key,
+                &observed.query.incarnation.expected_projection_sha256,
+                admitted,
+            )?);
+        }
         if let Some(parent) = self.path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -854,7 +910,10 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
             let Some(current) = current else {
                 return Ok(());
             };
-            let withdrawn = decode_correlation(&current.payload)?;
+            // Verify envelope schema, canonical signed payload, key/target
+            // binding, and stored_at receipt time before mutating any watermark.
+            let stored = decode_correlation_envelope(current)?;
+            let withdrawn = decode_correlation(&stored.canonical_bytes)?;
             let mut replacement = entries
                 .iter()
                 .filter(|entry| *entry != current)
@@ -884,7 +943,7 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
             self.observe_entries(&entries);
             let current = unique_envelope(&entries, TOPOLOGY_PUBLISHER_WATERMARK_TYPE, target)?;
             let stored = current
-                .map(|envelope| decode_publisher_watermark(target, &envelope.payload))
+                .map(|envelope| decode_publisher_watermark(target, envelope))
                 .transpose()?
                 .unwrap_or(0);
             // Also observe any existing correlation sequence for this target (including
@@ -951,7 +1010,7 @@ fn upsert_watermark_strict(
     }
     let existing = unique_envelope(entries, TOPOLOGY_PUBLISHER_WATERMARK_TYPE, target)?;
     let existing_seq = match existing {
-        Some(envelope) => decode_publisher_watermark(target, &envelope.payload)?,
+        Some(envelope) => decode_publisher_watermark(target, envelope)?,
         None => 0,
     };
     let next_seq = min_seq.max(existing_seq);
@@ -983,15 +1042,56 @@ fn publisher_watermark_envelope(
     })
 }
 
-fn decode_publisher_watermark(target: &str, payload: &[u8]) -> Result<u64> {
+fn decode_publisher_watermark(target: &str, envelope: &CultCacheEnvelope) -> Result<u64> {
+    ensure_schema(envelope, TOPOLOGY_PUBLISHER_WATERMARK_SCHEMA)?;
     let (schema, stored_target, sequence): (String, String, u64) =
-        cultcache_rs::decode_payload(payload)
-            .context("decoding Odin topology publisher watermark")?;
+        decode_canonical(&envelope.payload, "Odin topology publisher watermark")?;
     ensure!(
         schema == TOPOLOGY_PUBLISHER_WATERMARK_SCHEMA && stored_target == target,
         "Odin topology publisher watermark names another target or schema"
     );
     Ok(sequence)
+}
+
+fn admitted_activation_envelope(
+    presence_key: &str,
+    expected_projection_sha256: &str,
+    admitted: &StoredAdmittedActivation,
+) -> Result<CultCacheEnvelope> {
+    Ok(CultCacheEnvelope {
+        key: presence_key.into(),
+        r#type: TOPOLOGY_ADMITTED_ACTIVATION_TYPE.into(),
+        payload: rmp_serde::to_vec(&(
+            TOPOLOGY_ADMITTED_ACTIVATION_SCHEMA,
+            presence_key,
+            expected_projection_sha256,
+            admitted.activation_sha256.as_str(),
+        ))?,
+        stored_at: admitted.stored_at.clone(),
+        schema_id: Some(TOPOLOGY_ADMITTED_ACTIVATION_SCHEMA.into()),
+    })
+}
+
+fn decode_admitted_activation_envelope(
+    envelope: &CultCacheEnvelope,
+    presence_key: &str,
+    expected_projection_sha256: &str,
+) -> Result<StoredAdmittedActivation> {
+    ensure_schema(envelope, TOPOLOGY_ADMITTED_ACTIVATION_SCHEMA)?;
+    let (schema, stored_key, stored_expected, activation_sha256): (String, String, String, String) =
+        decode_canonical(&envelope.payload, "Odin topology admitted activation")?;
+    ensure!(
+        schema == TOPOLOGY_ADMITTED_ACTIVATION_SCHEMA
+            && stored_key == presence_key
+            && stored_expected == expected_projection_sha256
+            && !activation_sha256.is_empty(),
+        "Odin topology admitted activation names another incarnation or schema"
+    );
+    parse_rfc3339_millis(&envelope.stored_at)?;
+    Ok(StoredAdmittedActivation {
+        activation_sha256,
+        stored_at: envelope.stored_at.clone(),
+    })
 }
 
 /// Odin's own runtime presence cannot be admitted under the authority Idunn
@@ -1328,9 +1428,16 @@ where
                 canonical_bytes: canonical.clone(),
                 stored_at: rfc3339_millis(now)?,
             };
+            let replacement_admitted_activation = replacement_presence.as_ref().and_then(|_| {
+                authority.as_ref().map(|auth| StoredAdmittedActivation {
+                    activation_sha256: auth.activation_sha256().to_string(),
+                    stored_at: stored_correlation.stored_at.clone(),
+                })
+            });
             if self.store.compare_exchange(
                 &observed,
                 replacement_presence.as_ref(),
+                replacement_admitted_activation.as_ref(),
                 &stored_correlation,
             )? {
                 return Ok(canonical);
@@ -1370,7 +1477,10 @@ where
                     &stored_presence.canonical_bytes,
                     authority,
                     self.presence_context(stored_presence.trusted_received_at_unix_millis),
-                )?;
+                )
+                .context(PresenceAuthorityRefused(
+                    "stored presence of the current activation no longer authenticates",
+                ))?;
                 authenticate_runtime_presence_claim(
                     &stored_presence.canonical_bytes,
                     authority,
@@ -1442,7 +1552,14 @@ where
                                         || signed.observed_presence_publisher_sequence.is_some())
                             })
                         });
-                    let claims_current_activation = correlation_proves_current_activation
+                    let admitted_activation_proves_current = observed
+                        .admitted_activation
+                        .as_ref()
+                        .is_some_and(|admitted| {
+                            admitted.activation_sha256 == authority.activation_sha256()
+                        });
+                    let claims_current_activation = admitted_activation_proves_current
+                        || correlation_proves_current_activation
                         || decode_presence(&stored.canonical_bytes).is_ok_and(|record| {
                             record.activation_witness_sha256 == authority.activation_sha256()
                                 || record.activation_signer_identity_id
@@ -3183,6 +3300,7 @@ mod tests {
                 dependencies: Vec::new(),
             },
             presence: Some(stored),
+            admitted_activation: None,
             correlation: None,
             dependency_correlations: BTreeMap::new(),
         })
@@ -3857,6 +3975,128 @@ mod tests {
             assert!(regular_file_exists(&link).is_err());
             assert!(CultCacheIdunnProjectionSource::new(&link).projections("odin").is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn durable_admitted_activation_survives_refresh_expiry_and_withdrawal_to_block_rollback()
+    -> Result<()> {
+        let world = TestWorld::new()?;
+        let service = world.service("ghostlight", Vec::new(), false)?;
+        let inc = service.incarnation()?;
+        let store = SingleFileMessagePackBackingStore::new(&world.topology_path);
+
+        // Admit sequence 5 for activation 1.
+        let p5 = service.signed_presence(5, |_| {})?;
+        let admitted = decode_signed(&world.engine(NOW).admit_presence("ghostlight", &p5, NOW)?)?;
+        assert!(admitted.present && admitted.observed_presence_publisher_sequence == Some(5));
+
+        // Tamper stored presence (both activation_witness_sha256 and activation_signer_identity_id
+        // mutated, matching P5.3) so decode_presence field fallback is false.
+        let tamper_presence = |path: &Path| -> Result<()> {
+            let s = SingleFileMessagePackBackingStore::new(path);
+            let before = s.pull_all_read_only_snapshot()?;
+            let mut after = before.clone();
+            for env in &mut after {
+                if env.r#type == GameCultRuntimePresenceHealthRecord::TYPE {
+                    let mut rec = decode_presence(&env.payload)?;
+                    rec.activation_witness_sha256 = digest('f');
+                    rec.activation_signer_identity_id = "other-activation-signer".into();
+                    env.payload = rmp_serde::to_vec(&rec)?;
+                }
+            }
+            ensure!(s.compare_exchange_snapshot(&before, &after)?);
+            Ok(())
+        };
+
+        // Case B1.1: tamper + refresh() (overwrites correlation to present=false) ->
+        // subsequent admit_presence(seq=1) MUST still fail closed with PresenceAuthorityRefused.
+        tamper_presence(&world.topology_path)?;
+        let stale = decode_signed(&world.engine(NOW + 1_000).refresh(&inc)?.unwrap())?;
+        assert!(!stale.present);
+        let rollback = service.signed_presence(1, |r| r.observed_at_unix_millis = NOW + 2_000)?;
+        let err = world
+            .engine(NOW + 2_000)
+            .admit_presence("ghostlight", &rollback, NOW + 2_000)
+            .unwrap_err();
+        assert!(
+            err.downcast_ref::<PresenceAuthorityRefused>().is_some(),
+            "B1.1 must return PresenceAuthorityRefused after refresh(), got: {err:#}"
+        );
+
+        // Case B1.3: withdraw_correlation clears correlation, then re-project ->
+        // tampered stored presence MUST STILL fail closed with PresenceAuthorityRefused.
+        CultCacheOdinTopologyStore::new(&world.topology_path).withdraw_correlation(&inc)?;
+        let err_after_withdraw = world
+            .engine(NOW + 3_000)
+            .admit_presence("ghostlight", &rollback, NOW + 3_000)
+            .unwrap_err();
+        assert!(
+            err_after_withdraw
+                .downcast_ref::<PresenceAuthorityRefused>()
+                .is_some(),
+            "B1.3 must return PresenceAuthorityRefused after withdraw_correlation, got: {err_after_withdraw:#}"
+        );
+
+        // Case B1.2: legitimate >30s expiry refresh() + tamper -> MUST fail closed.
+        let world_exp = TestWorld::new()?;
+        let svc_exp = world_exp.service("ghostlight", Vec::new(), false)?;
+        let inc_exp = svc_exp.incarnation()?;
+        let p5_exp = svc_exp.signed_presence(5, |_| {})?;
+        world_exp
+            .engine(NOW)
+            .admit_presence("ghostlight", &p5_exp, NOW)?;
+        let expired =
+            decode_signed(&world_exp.engine(NOW + 60_000).refresh(&inc_exp)?.unwrap())?;
+        assert!(!expired.present);
+        tamper_presence(&world_exp.topology_path)?;
+        let rollback_exp =
+            svc_exp.signed_presence(1, |r| r.observed_at_unix_millis = NOW + 61_000)?;
+        let err_exp = world_exp
+            .engine(NOW + 61_000)
+            .admit_presence("ghostlight", &rollback_exp, NOW + 61_000)
+            .unwrap_err();
+        assert!(
+            err_exp
+                .downcast_ref::<PresenceAuthorityRefused>()
+                .is_some(),
+            "B1.2 must return PresenceAuthorityRefused after expiry refresh(), got: {err_exp:#}"
+        );
+
+        // Case B2.1: withdraw_correlation refuses substituted target/key payload
+        // without mutating victim target watermark.
+        let world_w = TestWorld::new()?;
+        let beta = world_w.service("beta", Vec::new(), false)?;
+        let beta_p = beta.signed_presence(1, |_| {})?;
+        world_w.engine(NOW).admit_presence("beta", &beta_p, NOW)?;
+        let ws = SingleFileMessagePackBackingStore::new(&world_w.topology_path);
+        let snap = ws.pull_all_read_only_snapshot()?;
+        let beta_corr = snap
+            .iter()
+            .find(|e| e.r#type == OdinRuntimeTopologyCorrelationRecord::TYPE)
+            .unwrap()
+            .clone();
+        let fake_alpha_inc = IncarnationRef::new("alpha", digest('1'));
+        let mut swapped = snap.clone();
+        swapped.push(CultCacheEnvelope {
+            key: fake_alpha_inc.key(),
+            ..beta_corr
+        });
+        ensure!(ws.compare_exchange_snapshot(&snap, &swapped)?);
+        assert!(
+            CultCacheOdinTopologyStore::new(&world_w.topology_path)
+                .withdraw_correlation(&fake_alpha_inc)
+                .is_err()
+        );
+
+        // Case B3.1: decode_publisher_watermark rejects trailing bytes and wrong schema_id.
+        let mut wm_trailing = publisher_watermark_envelope("beta", 5, &rfc3339_millis(NOW)?)?;
+        wm_trailing.payload.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        assert!(decode_publisher_watermark("beta", &wm_trailing).is_err());
+        let mut wm_schema = publisher_watermark_envelope("beta", 5, &rfc3339_millis(NOW)?)?;
+        wm_schema.schema_id = Some("wrong.schema.v99".into());
+        assert!(decode_publisher_watermark("beta", &wm_schema).is_err());
+        let _ = store;
         Ok(())
     }
 }
