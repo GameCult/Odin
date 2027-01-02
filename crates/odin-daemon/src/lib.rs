@@ -1435,6 +1435,12 @@ where
             "Odin topology admitted activation signer identity does not match"
         );
         let unsigned = if admitted.is_set_v2 {
+            ensure!(
+                admitted.activations.len() >= 2
+                    && admitted.activations.iter().next().map(String::as_str)
+                        == Some(admitted.activation_sha256.as_str()),
+                "Odin topology admitted activation v2 set is inconsistent"
+            );
             let sorted: Vec<String> = admitted.activations.iter().cloned().collect();
             admitted_activation_set_unsigned_payload(
                 presence_key,
@@ -1443,6 +1449,11 @@ where
                 &admitted.signer_identity_id,
             )?
         } else {
+            ensure!(
+                admitted.activations.len() == 1
+                    && admitted.activations.contains(&admitted.activation_sha256),
+                "Odin topology admitted activation v1 record is inconsistent"
+            );
             admitted_activation_unsigned_payload(
                 presence_key,
                 expected_projection_sha256,
@@ -1882,10 +1893,9 @@ where
                 &stored_correlation,
             )? {
                 if let Some(admitted_act) = &replacement_admitted_activation {
-                    self.record_admitted_activation(
-                        &presence_key,
-                        &admitted_act.activation_sha256,
-                    );
+                    for act in &admitted_act.activations {
+                        self.record_admitted_activation(&presence_key, act);
+                    }
                 }
                 return Ok(canonical);
             }
@@ -4732,6 +4742,82 @@ mod tests {
         assert!(
             err_e3d.downcast_ref::<PresenceAuthorityRefused>().is_some(),
             "E3d: presence deletion + refresh on pre-upgrade store must backfill and refuse rollback, got: {err_e3d:#}"
+        );
+
+        // S9-1: live multi-activation rotation where act2 > act1 lexicographically
+        // MUST record ALL v2 activations into in-process `admitted_activations`,
+        // refusing live rollback under both authority == Some(act2) and authority == None.
+        let world_s9 = TestWorld::new()?;
+        let svc_a = world_s9.service("ghostlight", Vec::new(), false)?;
+        let launch_b = IdunnRuntimeActivationLaunch::issue(
+            &svc_a.projection.expected,
+            digest('8'),
+            NOW - 10,
+            &world_s9.idunn_signer,
+        )?;
+        let act_a = svc_a
+            .projection
+            .activation
+            .as_ref()
+            .unwrap()
+            .canonical_sha256()?;
+        let act_b_rec = launch_b.activation().clone();
+        let act_b = act_b_rec.canonical_sha256()?;
+        let mut cred_b = Vec::new();
+        launch_b.write_credential(&mut cred_b)?;
+        let mut proj_b = svc_a.projection.clone();
+        proj_b.activation = Some(act_b_rec);
+        let signer_b = IdunnRuntimeActivationSigner::from_credential_reader(cred_b.as_slice())?;
+        let provider_signer = svc_a.provider_signer;
+        let (first_proj, first_signer, second_proj, second_signer) = if act_b > act_a {
+            (svc_a.projection, svc_a.activation_signer, proj_b, signer_b)
+        } else {
+            (proj_b, signer_b, svc_a.projection, svc_a.activation_signer)
+        };
+        assert!(
+            second_proj.activation.as_ref().unwrap().canonical_sha256()?
+                > first_proj.activation.as_ref().unwrap().canonical_sha256()?
+        );
+        world_s9.publish_projection(&first_proj)?;
+        let live_engine = world_s9.engine(NOW);
+        let first_svc = TestService {
+            projection: first_proj,
+            provider_signer,
+            activation_signer: first_signer,
+        };
+        let p5_first = first_svc.signed_presence(5, |_| {})?;
+        live_engine.admit_presence("ghostlight", &p5_first, NOW)?;
+        let saved_first_snap = SingleFileMessagePackBackingStore::new(&world_s9.topology_path)
+            .pull_all_read_only_snapshot()?;
+        // Switch authority to second_svc (act2 > act1) and admit seq 5.
+        world_s9.publish_projection(&second_proj)?;
+        let second_svc = TestService {
+            projection: second_proj,
+            provider_signer: first_svc.provider_signer,
+            activation_signer: second_signer,
+        };
+        let p5_second =
+            second_svc.signed_presence(5, |r| r.observed_at_unix_millis = NOW + 1_000)?;
+        live_engine.admit_presence("ghostlight", &p5_second, NOW + 1_000)?;
+        // Replay saved_first_snap (without presence) so disk only has v1 {act1}.
+        {
+            let s = SingleFileMessagePackBackingStore::new(&world_s9.topology_path);
+            let cur = s.pull_all_read_only_snapshot()?;
+            let replayed: Vec<_> = saved_first_snap
+                .iter()
+                .filter(|e| e.r#type != GameCultRuntimePresenceHealthRecord::TYPE)
+                .cloned()
+                .collect();
+            ensure!(s.compare_exchange_snapshot(&cur, &replayed)?);
+        }
+        let p1_second =
+            second_svc.signed_presence(1, |r| r.observed_at_unix_millis = NOW + 2_000)?;
+        let err_s9 = live_engine
+            .admit_presence("ghostlight", &p1_second, NOW + 2_000)
+            .unwrap_err();
+        assert!(
+            err_s9.downcast_ref::<PresenceAuthorityRefused>().is_some(),
+            "S9-1: live engine must record all v2 activations in RAM (including act2 > act1), got: {err_s9:#}"
         );
         Ok(())
     }
