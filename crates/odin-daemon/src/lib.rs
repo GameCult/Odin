@@ -355,8 +355,20 @@ pub fn read_regular_file_snapshot(path: &Path) -> Result<Option<Vec<CultCacheEnv
     {
         use std::os::fd::AsRawFd;
         let fd_path = format!("/proc/self/fd/{}", file.as_raw_fd());
-        let entries =
-            SingleFileMessagePackBackingStore::new(&fd_path).pull_all_read_only_snapshot()?;
+        let path_str = path.display().to_string();
+        let entries = SingleFileMessagePackBackingStore::new(&fd_path)
+            .pull_all_read_only_snapshot()
+            .map_err(|error| {
+                let normalized = format!("{error:#}").replace(&fd_path, &path_str);
+                if let Some(io_err) = error
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+                {
+                    anyhow::Error::new(std::io::Error::new(io_err.kind(), normalized))
+                } else {
+                    anyhow::anyhow!(normalized)
+                }
+            })?;
         drop(file);
         Ok(Some(entries))
     }
