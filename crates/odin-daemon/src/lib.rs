@@ -273,52 +273,81 @@ impl IdunnProjectionSource for CultCacheIdunnProjectionSource {
 /// Open `path` strictly as a non-symlink regular file without TOCTOU between
 /// metadata inspection and opening. Returns `Ok(None)` exclusively on
 /// `ErrorKind::NotFound`.
+///
+/// On Unix, opens directly with `O_NOFOLLOW | O_NONBLOCK` so symlinks (dangling,
+/// unreadable, FIFO, or hardlink-aliased) are atomically rejected by the kernel
+/// (`ELOOP`) and FIFOs can never stall the serving loop.
 fn open_verified_regular_file(path: &Path) -> Result<Option<std::fs::File>> {
-    for _ in 0..3 {
-        let link_meta = match std::fs::symlink_metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(
-                    anyhow::Error::new(error).context(format!("inspecting {}", path.display()))
-                );
-            }
-        };
-        ensure!(
-            link_meta.file_type().is_file(),
-            "path {} is not a regular file",
-            path.display()
-        );
-        let file = match std::fs::File::open(path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+                bail!("path {} is not a regular file", path.display());
+            }
             Err(error) => {
                 return Err(
                     anyhow::Error::new(error).context(format!("opening {}", path.display()))
                 );
             }
         };
-        let fd_meta = file
-            .metadata()
-            .map_err(|error| anyhow::Error::new(error).context(format!("statting {}", path.display())))?;
+        let fd_meta = file.metadata().map_err(|error| {
+            anyhow::Error::new(error).context(format!("statting {}", path.display()))
+        })?;
         ensure!(
             fd_meta.file_type().is_file(),
             "path {} is not a regular file",
             path.display()
         );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if (link_meta.dev(), link_meta.ino()) != (fd_meta.dev(), fd_meta.ino()) {
-                continue;
-            }
-        }
-        return Ok(Some(file));
+        Ok(Some(file))
     }
-    Err(anyhow::Error::new(std::io::Error::new(
-        std::io::ErrorKind::Interrupted,
-        format!("path {} was replaced concurrently during open", path.display()),
-    )))
+    #[cfg(not(unix))]
+    {
+        for _ in 0..3 {
+            let link_meta = match std::fs::symlink_metadata(path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => {
+                    return Err(
+                        anyhow::Error::new(error).context(format!("inspecting {}", path.display()))
+                    );
+                }
+            };
+            ensure!(
+                link_meta.file_type().is_file(),
+                "path {} is not a regular file",
+                path.display()
+            );
+            let file = match std::fs::File::open(path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(
+                        anyhow::Error::new(error).context(format!("opening {}", path.display()))
+                    );
+                }
+            };
+            let fd_meta = file.metadata().map_err(|error| {
+                anyhow::Error::new(error).context(format!("statting {}", path.display()))
+            })?;
+            ensure!(
+                fd_meta.file_type().is_file(),
+                "path {} is not a regular file",
+                path.display()
+            );
+            return Ok(Some(file));
+        }
+        Err(anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            format!("path {} was replaced concurrently during open", path.display()),
+        )))
+    }
 }
 
 /// Returns `Ok(false)` only when `symlink_metadata(path)` reports
@@ -355,18 +384,42 @@ pub fn read_regular_file_snapshot(path: &Path) -> Result<Option<Vec<CultCacheEnv
     {
         use std::os::fd::AsRawFd;
         let fd_path = format!("/proc/self/fd/{}", file.as_raw_fd());
+        // Verify /proc/self/fd/<fd> exists so an unmounted /proc fails as an
+        // io::Error (ProjectionUnreadable) instead of letting cultcache-rs treat
+        // ENOENT as an absent empty store.
+        std::fs::symlink_metadata(&fd_path).map_err(|error| {
+            anyhow::Error::new(error)
+                .context(format!("inspecting {fd_path} for {}", path.display()))
+        })?;
         let path_str = path.display().to_string();
         let entries = SingleFileMessagePackBackingStore::new(&fd_path)
             .pull_all_read_only_snapshot()
             .map_err(|error| {
-                let normalized = format!("{error:#}").replace(&fd_path, &path_str);
-                if let Some(io_err) = error
+                if let Some(unreadable) = error
+                    .downcast_ref::<cultcache_rs::CultCacheStoreUnreadable>()
+                    .or_else(|| {
+                        error
+                            .chain()
+                            .find_map(|cause| cause.downcast_ref::<cultcache_rs::CultCacheStoreUnreadable>())
+                    })
+                {
+                    let kind = unreadable.kind;
+                    let detail = error
+                        .source()
+                        .map(|s| format!("{s:#}").replace(&fd_path, &path_str))
+                        .unwrap_or_else(|| format!("{error:#}").replace(&fd_path, &path_str));
+                    anyhow::anyhow!(detail).context(cultcache_rs::CultCacheStoreUnreadable {
+                        path: path.to_path_buf(),
+                        kind,
+                    })
+                } else if let Some(io_err) = error
                     .chain()
                     .find_map(|cause| cause.downcast_ref::<std::io::Error>())
                 {
+                    let normalized = format!("{error:#}").replace(&fd_path, &path_str);
                     anyhow::Error::new(std::io::Error::new(io_err.kind(), normalized))
                 } else {
-                    anyhow::anyhow!(normalized)
+                    anyhow::anyhow!(format!("{error:#}").replace(&fd_path, &path_str))
                 }
             })?;
         drop(file);
@@ -1372,9 +1425,10 @@ where
                         return Err(file_absent_unreadable_error());
                     }
                     Err(error)
-                        if error
-                            .chain()
-                            .any(|cause| cause.is::<ProjectionUnreadable>()) =>
+                        if error.is::<ProjectionUnreadable>()
+                            || error
+                                .chain()
+                                .any(|cause| cause.is::<ProjectionUnreadable>()) =>
                     {
                         return Err(error);
                     }
@@ -3207,7 +3261,58 @@ mod tests {
             "expected ProjectionUnreadable, got {err:?}"
         );
 
+        // Also verify real anyhow `.context(ProjectionUnreadable)` I/O error
+        // on dependency lookup aborts reconcile without degrading or burning watermark.
+        struct ProviderUnreadableSource {
+            inner: CultCacheIdunnProjectionSource,
+            provider_target: String,
+        }
+        impl IdunnProjectionSource for ProviderUnreadableSource {
+            fn projections(&self, target: &str) -> Result<Vec<IdunnRuntimeProjection>> {
+                self.inner.projections(target)
+            }
+            fn lookup_projection_state(
+                &self,
+                incarnation: &IncarnationRef,
+            ) -> Result<ProjectionLookup> {
+                if incarnation.target == self.provider_target {
+                    return Err(anyhow::Error::new(std::io::Error::from(
+                        std::io::ErrorKind::PermissionDenied,
+                    ))
+                    .context("permission denied reading provider projection")
+                    .context(ProjectionUnreadable));
+                }
+                self.inner.lookup_projection_state(incarnation)
+            }
+        }
+        let unreadable_engine = OdinTopologyAuthority::new(
+            ProviderUnreadableSource {
+                inner: CultCacheIdunnProjectionSource::new(&world.projection_path),
+                provider_target: "provider".into(),
+            },
+            CultCacheOdinTopologyStore::new(&world.topology_path),
+            &world.odin_signer,
+            FixedClock(NOW + 11),
+            world.idunn_anchor.clone(),
+            AuthenticationPolicy::default(),
+        );
+        let u_err = unreadable_engine
+            .refresh(&consumer.incarnation()?)
+            .expect_err("ProjectionUnreadable on dependency must abort reconcile");
+        assert!(
+            u_err.is::<ProjectionUnreadable>(),
+            "expected ProjectionUnreadable, got {u_err:?}"
+        );
+
         // Stored ready correlation and publisher watermark must remain untouched.
+        let snapshot_entries = SingleFileMessagePackBackingStore::new(&world.topology_path)
+            .pull_all_read_only_snapshot()?;
+        let watermark_entry =
+            unique_envelope(&snapshot_entries, TOPOLOGY_PUBLISHER_WATERMARK_TYPE, "consumer")?
+                .expect("consumer watermark record must exist");
+        let watermark_seq = decode_publisher_watermark("consumer", &watermark_entry.payload)?;
+        assert_eq!(watermark_seq, seq_before);
+
         let after_bytes = engine
             .current_signed_correlation(&consumer.incarnation()?)?
             .expect("consumer correlation must remain stored");
