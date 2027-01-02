@@ -623,11 +623,15 @@ pub trait OdinTopologyStore {
 /// documents directly instead of inventing a parallel admission schema.
 pub struct CultCacheOdinTopologyStore {
     path: PathBuf,
+    watermark_floor: std::sync::Mutex<BTreeMap<String, u64>>,
 }
 
 impl CultCacheOdinTopologyStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            watermark_floor: std::sync::Mutex::new(BTreeMap::new()),
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -802,10 +806,28 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
                 .map(|envelope| decode_publisher_watermark(target, &envelope.payload))
                 .transpose()?
                 .unwrap_or(0);
-            // The stored correlation can be ahead of the mark on the first pass
-            // after this record was introduced, so take whichever is higher.
+            // Also observe any existing correlation sequence for this target (including
+            // sibling incarnations on pre-watermark migration) and our in-process floor
+            // so a transient missing topology.cc never resets a live process back to 1.
+            let sibling_max = entries
+                .iter()
+                .filter(|entry| entry.r#type == OdinRuntimeTopologyCorrelationRecord::TYPE)
+                .filter_map(|entry| decode_correlation_envelope(entry).ok())
+                .filter(|corr| corr.target == target)
+                .map(|corr| corr.publisher_sequence)
+                .max()
+                .unwrap_or(0);
+            let floor = self
+                .watermark_floor
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(target)
+                .copied()
+                .unwrap_or(0);
             let next = stored
                 .max(prior)
+                .max(sibling_max)
+                .max(floor)
                 .checked_add(1)
                 .context("Odin topology publisher sequence exhausted")?;
             let replacement = publisher_watermark_envelope(target, next, &Utc::now().to_rfc3339())?;
@@ -822,6 +844,14 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
                 }],
                 &[replacement],
             )? {
+                let mut floors = self
+                    .watermark_floor
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                floors
+                    .entry(target.to_string())
+                    .and_modify(|v| *v = (*v).max(next))
+                    .or_insert(next);
                 return Ok(next);
             }
         }
@@ -1274,23 +1304,31 @@ where
             // authenticates, the count is unknowable and the claim is
             // refused (fail-closed).
             let same_publisher = match observed.presence.as_ref() {
-                Some(stored)
-                    if decode_presence(&stored.canonical_bytes).is_ok_and(|record| {
-                        record.activation_witness_sha256 == authority.activation_sha256()
-                    }) =>
-                {
-                    Some(
-                        authenticate_runtime_presence_claim(
-                            &stored.canonical_bytes,
-                            authority,
-                            self.presence_context(stored.trusted_received_at_unix_millis),
-                        )
-                        .context(PresenceAuthorityRefused(
-                            "stored presence of the current activation no longer authenticates",
-                        ))?,
-                    )
+                Some(stored) => {
+                    let claims_current_witness =
+                        decode_presence(&stored.canonical_bytes).is_ok_and(|record| {
+                            record.activation_witness_sha256 == authority.activation_sha256()
+                        });
+                    // Cryptographically authenticate under the current activation
+                    // signer first so disagreement-bearing claims (mismatched
+                    // self-asserted activation_witness_sha256, valid current-activation
+                    // signature) STILL enforce monotonic sequence progression and cannot
+                    // be rolled back by replaying an earlier sequence.
+                    match authenticate_runtime_presence_claim(
+                        &stored.canonical_bytes,
+                        authority,
+                        self.presence_context(stored.trusted_received_at_unix_millis),
+                    ) {
+                        Ok(authenticated) => Some(authenticated),
+                        Err(error) if claims_current_witness => {
+                            return Err(error).context(PresenceAuthorityRefused(
+                                "stored presence of the current activation no longer authenticates",
+                            ));
+                        }
+                        Err(_) => None,
+                    }
                 }
-                _ => None,
+                None => None,
             };
             if let Some(stored) = &same_publisher {
                 let stored_sequence = stored.record().publisher_sequence;

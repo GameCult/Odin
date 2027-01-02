@@ -1136,6 +1136,39 @@ fn read_single_runtime_record(
 }
 
 #[cfg(unix)]
+fn validate_inherited_signer_fd(fd: std::os::fd::RawFd, label: &str) -> Result<()> {
+    // SAFETY: fcntl(F_GETFD / F_SETFD / F_GETFL) and fstat on an integer fd
+    // do not assume ownership; an unopened fd returns -1 / EBADF safely.
+    let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    ensure!(
+        fd_flags != -1,
+        "systemd signer descriptor {label} (fd {fd}) is not open"
+    );
+    let set_res = unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) };
+    ensure!(
+        set_res != -1,
+        "failed to set FD_CLOEXEC on systemd signer descriptor {label} (fd {fd})"
+    );
+    let status_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    ensure!(
+        status_flags != -1 && (status_flags & libc::O_ACCMODE) != libc::O_WRONLY,
+        "systemd signer descriptor {label} (fd {fd}) is not readable"
+    );
+    let mut stat_buf: libc::stat = unsafe { std::mem::zeroed() };
+    let stat_res = unsafe { libc::fstat(fd, &mut stat_buf) };
+    ensure!(
+        stat_res == 0,
+        "failed to fstat systemd signer descriptor {label} (fd {fd})"
+    );
+    let file_type = stat_buf.st_mode & libc::S_IFMT;
+    ensure!(
+        file_type == libc::S_IFREG || file_type == libc::S_IFIFO,
+        "systemd signer descriptor {label} (fd {fd}) must be a regular file or pipe"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
 fn take_runtime_signer_descriptors() -> Result<(File, File)> {
     let pid = required_environment(SYSTEMD_LISTEN_PID_ENVIRONMENT)?;
     let count = required_environment(SYSTEMD_LISTEN_FDS_ENVIRONMENT)?;
@@ -1148,23 +1181,26 @@ fn take_runtime_signer_descriptors() -> Result<(File, File)> {
     // value is not merely different, it names something this process cannot
     // observe. Requiring equality made every candidate exit immediately.
     //
-    // The protocol check exists so a child does not mistake inherited
-    // LISTEN_FDS for its own. What replaces it here is stronger than a pid
-    // comparison: the exact descriptor count and name order below, and then the
-    // content itself, which must verify against the trust anchor Idunn
-    // published. Descriptors that were not Idunn's fail that verification.
-    ensure!(!pid.is_empty(), "systemd passed no listener pid");
+    // Validate the descriptor count, exact name order, and kernel FD state
+    // (open, readable regular file/pipe, FD_CLOEXEC set) BEFORE taking raw FD
+    // ownership so stale LISTEN_* env vars can never alias FD 3 with a socket
+    // or trigger an I/O-safety SIGABRT.
+    ensure!(
+        !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) && pid != "0",
+        "systemd passed an invalid listener pid"
+    );
     ensure!(count == "2", "Odin requires exactly two signer descriptors");
     ensure!(
         names == format!("{ACTIVATION_SIGNER_FD_NAME}:{PROVIDER_SIGNER_FD_NAME}"),
         "systemd signer descriptor names or order differ from Idunn's contract"
     );
-    // SAFETY: `take_runtime_signer_descriptors` is called as the first action
-    // in `main()`, before binding any socket or opening any file. The exact
-    // systemd LISTEN_* contract above assigns sole ownership of descriptors 3
-    // and 4 to this process, so they cannot alias any FD opened by Odin.
+    validate_inherited_signer_fd(SYSTEMD_LISTEN_FDS_START, ACTIVATION_SIGNER_FD_NAME)?;
+    validate_inherited_signer_fd(SYSTEMD_LISTEN_FDS_START + 1, PROVIDER_SIGNER_FD_NAME)?;
+    // SAFETY: `take_runtime_signer_descriptors` runs before binding any socket
+    // or opening any file, and both FDs 3 and 4 have just been verified open,
+    // readable regular files/pipes with FD_CLOEXEC set.
     let activation = unsafe { File::from_raw_fd(SYSTEMD_LISTEN_FDS_START) };
-    // SAFETY: descriptor 4 is distinct and covered by the same exact contract.
+    // SAFETY: descriptor 4 is distinct and verified above.
     let provider = unsafe { File::from_raw_fd(SYSTEMD_LISTEN_FDS_START + 1) };
     Ok((activation, provider))
 }
