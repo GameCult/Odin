@@ -620,7 +620,9 @@ impl RuntimeState {
             return Ok(None);
         };
         if envelope.r#type != GameCultRuntimePresenceHealthRecord::TYPE {
-            return Ok(is_peer_document_type(&envelope.r#type).then(|| {
+            let schema_matches_type =
+                document_type_for_schema(&schema_id).ok().as_deref() == Some(envelope.r#type.as_str());
+            return Ok((schema_matches_type && is_peer_document_type(&envelope.r#type)).then(|| {
                 (
                     CultNetRawDocumentRecord {
                         schema_id,
@@ -650,14 +652,11 @@ impl RuntimeState {
             return Ok(None);
         };
         let now = unix_millis()?;
-        let Some(presence) = topology.verify_public_presence(envelope, &projection, now)? else {
+        let Some((presence, lease_bound)) =
+            topology.verify_public_presence(envelope, &projection, now)?
+        else {
             return Ok(None);
         };
-        let lease_sha = projection
-            .current_lease
-            .as_ref()
-            .and_then(|lease| lease.canonical_sha256().ok());
-        let lease_bound = lease_sha.is_some() && presence.write_lease_sha256 == lease_sha;
         let rank = PresenceRank {
             lease_bound,
             is_active: presence.state == "active",
@@ -795,9 +794,10 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "Usage: odin-daemon --store <PATH> --idunn-projection <PATH> --idunn-trust-anchor <PATH>\n\
+            "Usage: odin-daemon --state-root <PATH> --idunn-projection <PATH> --idunn-anchor <PATH>\n\
              Env: GAMECULT_IDUNN_RUNTIME_BUNDLE, GAMECULT_IDUNN_CANDIDATE_BIND, \
-             GAMECULT_IDUNN_PROCESS_WRITE_LEASE, ODIN_TOPOLOGY_IDENTITY, LISTEN_PID, LISTEN_FDS"
+             GAMECULT_IDUNN_PROCESS_WRITE_LEASE, ODIN_TOPOLOGY_IDENTITY, \
+             LISTEN_PID, LISTEN_FDS, LISTEN_FDNAMES"
         );
         return Ok(());
     }
@@ -1162,7 +1162,8 @@ fn read_single_runtime_record(
     expected_type: &str,
     expected_schema: &str,
 ) -> Result<(String, Vec<u8>)> {
-    let entries = SingleFileMessagePackBackingStore::new(path).pull_all_read_only_snapshot()?;
+    let entries = odin_daemon::read_regular_file_snapshot(path)?
+        .with_context(|| format!("runtime authority store {} is absent", path.display()))?;
     let [envelope] = entries.as_slice() else {
         bail!("runtime authority store must contain exactly one record");
     };
@@ -1280,7 +1281,8 @@ fn take_runtime_signer_descriptors() -> Result<(File, File)> {
 }
 
 fn read_trust_anchor<P: ServiceIdentityProfile>(path: &Path) -> Result<ServiceIdentityTrustAnchor> {
-    let entries = SingleFileMessagePackBackingStore::new(path).pull_all_read_only_snapshot()?;
+    let entries = odin_daemon::read_regular_file_snapshot(path)?
+        .with_context(|| format!("service trust-anchor store {} is absent", path.display()))?;
     let [envelope] = entries.as_slice() else {
         bail!("service trust-anchor store must contain exactly one document");
     };
@@ -3793,5 +3795,40 @@ mod tests {
             ),
             Some(9)
         );
+    }
+
+    #[test]
+    fn public_document_rejects_peer_envelope_spoofing_presence_schema() -> Result<()> {
+        let odin = activated_odin()?;
+        let projections = CultCacheIdunnProjectionSource::new(&odin.state.borrow().options.idunn_projection);
+        let spoofed = CultCacheEnvelope {
+            key: "heimdall".into(),
+            r#type: "ghostlight.spoof".into(),
+            payload: vec![1],
+            stored_at: rfc3339_millis(unix_millis()?)?,
+            schema_id: Some(GAMECULT_RUNTIME_PRESENCE_HEALTH_SCHEMA.into()),
+        };
+        assert!(
+            odin.state
+                .borrow()
+                .public_document(&projections, &spoofed)?
+                .is_none(),
+            "B-R7-3: peer envelope with mismatched presence schema_id must be rejected"
+        );
+        let legitimate = CultCacheEnvelope {
+            key: "heimdall".into(),
+            r#type: "ghostlight.status".into(),
+            payload: vec![1],
+            stored_at: rfc3339_millis(unix_millis()?)?,
+            schema_id: Some("ghostlight.status.v1".into()),
+        };
+        assert!(
+            odin.state
+                .borrow()
+                .public_document(&projections, &legitimate)?
+                .is_some(),
+            "legitimate peer envelope with matching schema_id must still be served"
+        );
+        Ok(())
     }
 }

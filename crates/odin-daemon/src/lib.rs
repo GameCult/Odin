@@ -1429,7 +1429,7 @@ where
         envelope: &CultCacheEnvelope,
         projection: &IdunnRuntimeProjection,
         now: u64,
-    ) -> Result<Option<GameCultRuntimePresenceHealthRecord>> {
+    ) -> Result<Option<(GameCultRuntimePresenceHealthRecord, bool)>> {
         if envelope.schema_id.as_deref() != Some(GAMECULT_RUNTIME_PRESENCE_HEALTH_SCHEMA) {
             return Ok(None);
         }
@@ -1462,6 +1462,10 @@ where
         if !authority_disagreements.is_empty() {
             return Ok(None);
         }
+        let (lease_sha256, lease_disagreement) = classify_current_lease(projection)?;
+        if lease_disagreement.is_some() {
+            return Ok(None);
+        }
         if authenticate_runtime_presence_claim(
             &envelope.payload,
             &authority,
@@ -1484,7 +1488,19 @@ where
         if !correlated.disagreements().is_empty() {
             return Ok(None);
         }
-        Ok(Some(presence))
+        let mut lease_disagreements = Vec::new();
+        let verified_lease = correlate_write_lease(
+            &projection.expected,
+            lease_sha256.as_deref(),
+            presence.write_lease_sha256.as_deref(),
+            &presence.state,
+            &mut lease_disagreements,
+        );
+        if !lease_disagreements.is_empty() {
+            return Ok(None);
+        }
+        let lease_bound = verified_lease.is_some() && verified_lease == lease_sha256;
+        Ok(Some((presence, lease_bound)))
     }
 
     fn record_admitted_activation(&self, presence_key: &str, activation_sha256: &str) {
@@ -1966,8 +1982,9 @@ where
                 0
             };
             let refresh_due = prior.as_ref().is_some_and(|record| {
-                now.saturating_sub(record.observed_at_unix_millis)
-                    >= self.policy.correlation_maximum_age_millis / 2
+                record.observed_at_unix_millis > now
+                    || now.saturating_sub(record.observed_at_unix_millis)
+                        >= self.policy.correlation_maximum_age_millis / 2
             });
             if replacement_presence.is_none()
                 && replacement_admitted_activation.is_none()
@@ -2145,6 +2162,10 @@ where
                     replacement: None,
                 });
             }
+            ensure!(
+                received_at <= now.saturating_add(self.policy.presence_maximum_future_skew_millis),
+                "runtime presence trusted_received_at_unix_millis is in the future relative to Odin clock"
+            );
             let claim = authenticate_runtime_presence_claim(
                 bytes,
                 authority,
@@ -2361,10 +2382,14 @@ where
                 else {
                     return Ok(evidence);
                 };
-                let Ok((current_lease_sha256, _)) = classify_current_lease(&provider_projection)
+                let Ok((current_lease_sha256, lease_disagreement)) =
+                    classify_current_lease(&provider_projection)
                 else {
                     return Ok(evidence);
                 };
+                if lease_disagreement.is_some() {
+                    return Ok(evidence);
+                }
                 let Ok(authenticated) = authenticate_odin_runtime_topology_correlation(
                     &stored.canonical_bytes,
                     &provider_authority,
@@ -4972,6 +4997,127 @@ mod tests {
         assert!(
             err_s9.downcast_ref::<PresenceAuthorityRefused>().is_some(),
             "S9-1: live engine must record all v2 activations in RAM (including act2 > act1), got: {err_s9:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn verify_public_presence_enforces_write_lease_and_backward_clock_refreshes_correlation()
+    -> Result<()> {
+        // B-R7-1: verify_public_presence must reject fenced/revoked-lease active presences
+        // and mismatched projected leases, while allowing legitimate warming presences and
+        // computing lease_bound from classify_current_lease.
+        let world = TestWorld::new()?;
+        let svc = world.service("ghostlight", Vec::new(), true)?;
+        let lease_sha = svc
+            .projection
+            .current_lease
+            .as_ref()
+            .unwrap()
+            .canonical_sha256()?;
+        let active_bytes = svc.signed_presence(1, |r| {
+            r.state = "active".into();
+            r.write_lease_sha256 = Some(lease_sha.clone());
+        })?;
+        let env = CultCacheEnvelope {
+            key: presence_store_key(
+                &IncarnationRef::new(
+                    "ghostlight",
+                    svc.projection.expected.canonical_sha256()?,
+                ),
+                svc.provider_signer.identity_id(),
+            ),
+            r#type: GameCultRuntimePresenceHealthRecord::TYPE.into(),
+            payload: active_bytes,
+            stored_at: rfc3339_millis(NOW)?,
+            schema_id: Some(GAMECULT_RUNTIME_PRESENCE_HEALTH_SCHEMA.into()),
+        };
+        let engine = world.engine(NOW);
+        let (_, bound) = engine
+            .verify_public_presence(&env, &svc.projection, NOW)?
+            .expect("valid lease-bound active presence must verify");
+        assert!(bound, "bound active presence must report lease_bound = true");
+
+        // Fenced incumbent (current_lease withdrawn -> None): must NOT be served!
+        let mut fenced_proj = svc.projection.clone();
+        fenced_proj.current_lease = None;
+        assert!(
+            engine
+                .verify_public_presence(&env, &fenced_proj, NOW)?
+                .is_none(),
+            "B-R7-1: fenced active presence with revoked write lease must be excluded"
+        );
+
+        // Mismatched projected lease (fails lease_binds): must NOT be served!
+        let mut bad_lease_proj = svc.projection.clone();
+        bad_lease_proj
+            .current_lease
+            .as_mut()
+            .unwrap()
+            .expected_projection_sha256 = digest('f');
+        let bad_lease_sha = bad_lease_proj
+            .current_lease
+            .as_ref()
+            .unwrap()
+            .canonical_sha256()?;
+        let bad_active_bytes = svc.signed_presence(2, |r| {
+            r.state = "active".into();
+            r.write_lease_sha256 = Some(bad_lease_sha);
+        })?;
+        let bad_env = CultCacheEnvelope {
+            payload: bad_active_bytes,
+            ..env.clone()
+        };
+        assert!(
+            engine
+                .verify_public_presence(&bad_env, &bad_lease_proj, NOW)?
+                .is_none(),
+            "B-R7-1: unbound mismatched projected lease must be excluded"
+        );
+
+        // Legitimate warming presence with write_lease_sha256 = None still verifies (lease_bound = false).
+        let warming_bytes = svc.signed_presence(3, |r| {
+            r.state = "warming".into();
+            r.write_lease_sha256 = None;
+        })?;
+        let warming_env = CultCacheEnvelope {
+            payload: warming_bytes,
+            ..env
+        };
+        let (warming_rec, warming_bound) = engine
+            .verify_public_presence(&warming_env, &fenced_proj, NOW)?
+            .expect("legitimate warming presence without lease must still verify");
+        assert_eq!(warming_rec.state, "warming");
+        assert!(!warming_bound);
+
+        // B-R7-2: backward clock step must trigger refresh_due and rewrite observed_at_unix_millis
+        // to `now` instead of leaving a future-dated correlation unrefreshed.
+        let world_clk = TestWorld::new()?;
+        let prov = world_clk.service("ghostlight", Vec::new(), false)?;
+        let prov_inc = IncarnationRef::new(
+            "ghostlight",
+            prov.projection.expected.canonical_sha256()?,
+        );
+        let p1 = prov.signed_presence(1, |r| r.observed_at_unix_millis = NOW)?;
+        // Reject future received_at (> now + skew).
+        assert!(
+            world_clk
+                .engine(NOW)
+                .admit_presence("ghostlight", &p1, NOW + 20_000)
+                .is_err(),
+            "admit_presence must reject future trusted_received_at_unix_millis"
+        );
+        // Admit when clock was 20s ahead (still within 30s presence_maximum_age_millis).
+        world_clk
+            .engine(NOW + 20_000)
+            .admit_presence("ghostlight", &p1, NOW + 20_000)?;
+        // Step clock backward by 15s to NOW + 5_000; refresh must rewrite observed_at to NOW + 5_000.
+        let refreshed_bytes = world_clk.engine(NOW + 5_000).refresh(&prov_inc)?;
+        let refreshed = decode_correlation(&refreshed_bytes)?;
+        assert_eq!(
+            refreshed.observed_at_unix_millis,
+            NOW + 5_000,
+            "B-R7-2: backward clock step must refresh future-dated correlation"
         );
         Ok(())
     }
