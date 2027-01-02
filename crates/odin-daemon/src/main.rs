@@ -76,7 +76,10 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const PROJECTION_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(2);
 const MAX_RECENT_WARMING_PROOFS: usize = 64;
-const WARMING_PROOF_LIFETIME_MILLIS: u64 = 60_000;
+// Match BOOTSTRAP_LEASE_TIMEOUT (300s) so an incumbent fencing window (up to
+// 90s before SIGKILL) never expires the candidate's Warming proof before Idunn
+// grants its write lease.
+const WARMING_PROOF_LIFETIME_MILLIS: u64 = 300_000;
 const CAS_ATTEMPTS: usize = 8;
 const MAX_SCHEMA_ID_BYTES: usize = 256;
 const MAX_RECORD_KEY_BYTES: usize = 512;
@@ -1457,10 +1460,150 @@ fn validate_raw_document_shape(document: &CultNetRawDocumentRecord) -> Result<()
         "raw provider document has an invalid key, encoding, or payload"
     );
     document_type_for_schema(&document.schema_id)?;
-    cultcache_rs::check_payload_depth(&document.payload)
-        .context("raw provider document payload exceeds MessagePack depth limit")?;
+    // TODO(cultlib-upgrade): replace with `cultcache_rs::validate_msgpack_payload`
+    // once Idunn+Odin migrate projection keys off multi-type shared keys for
+    // CultLib >= d73c671 (`SchemaConflictError` on shared keys).
+    validate_bounded_msgpack_payload(&document.payload)
+        .context("raw provider document payload is not a valid bounded MessagePack value")?;
     DateTime::parse_from_rfc3339(&document.stored_at)
         .context("raw provider document has an invalid stored_at")?;
+    Ok(())
+}
+
+/// Iterative strict single-value MessagePack validator (max container depth 256).
+/// Rejects empty buffers, `0xc1`, truncated strings/bins/exts/scalars, unclosed
+/// containers, depth > 256, and trailing bytes.
+fn validate_bounded_msgpack_payload(bytes: &[u8]) -> Result<()> {
+    const MAX_DEPTH: usize = 256;
+    ensure!(!bytes.is_empty(), "empty MessagePack payload");
+    let mut pos = 0usize;
+    let mut stack: Vec<usize> = vec![1];
+    let take = |pos: &mut usize, n: usize| -> Result<&[u8]> {
+        let end = pos
+            .checked_add(n)
+            .context("MessagePack length overflow")?;
+        ensure!(end <= bytes.len(), "truncated MessagePack payload");
+        let slice = &bytes[*pos..end];
+        *pos = end;
+        Ok(slice)
+    };
+    while let Some(remaining) = stack.last_mut() {
+        if *remaining == 0 {
+            stack.pop();
+            continue;
+        }
+        *remaining -= 1;
+        let marker = take(&mut pos, 1)?[0];
+        let mut push_container = |items: usize| -> Result<()> {
+            ensure!(
+                stack.len() <= MAX_DEPTH,
+                "MessagePack nesting depth exceeds {MAX_DEPTH}"
+            );
+            if items > 0 {
+                stack.push(items);
+            }
+            Ok(())
+        };
+        match marker {
+            0x00..=0x7f | 0xe0..=0xff | 0xc0 | 0xc2 | 0xc3 => {}
+            0xc1 => bail!("invalid MessagePack never-used marker 0xc1"),
+            0x80..=0x8f => {
+                let pairs = usize::from(marker & 0x0f);
+                push_container(pairs * 2)?;
+            }
+            0x90..=0x9f => {
+                let elems = usize::from(marker & 0x0f);
+                push_container(elems)?;
+            }
+            0xa0..=0xbf => {
+                let len = usize::from(marker & 0x1f);
+                take(&mut pos, len)?;
+            }
+            0xc4 | 0xd9 => {
+                let len = usize::from(take(&mut pos, 1)?[0]);
+                take(&mut pos, len)?;
+            }
+            0xc5 | 0xda => {
+                let b = take(&mut pos, 2)?;
+                let len = usize::from(u16::from_be_bytes([b[0], b[1]]));
+                take(&mut pos, len)?;
+            }
+            0xc6 | 0xdb => {
+                let b = take(&mut pos, 4)?;
+                let len = usize::try_from(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+                    .context("MessagePack length overflows usize")?;
+                take(&mut pos, len)?;
+            }
+            0xc7 => {
+                let len = usize::from(take(&mut pos, 1)?[0]);
+                take(&mut pos, 1)?; // ext type
+                take(&mut pos, len)?;
+            }
+            0xc8 => {
+                let b = take(&mut pos, 2)?;
+                let len = usize::from(u16::from_be_bytes([b[0], b[1]]));
+                take(&mut pos, 1)?; // ext type
+                take(&mut pos, len)?;
+            }
+            0xc9 => {
+                let b = take(&mut pos, 4)?;
+                let len = usize::try_from(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+                    .context("MessagePack ext length overflows usize")?;
+                take(&mut pos, 1)?; // ext type
+                take(&mut pos, len)?;
+            }
+            0xca | 0xce | 0xd2 => {
+                take(&mut pos, 4)?;
+            }
+            0xcb | 0xcf | 0xd3 => {
+                take(&mut pos, 8)?;
+            }
+            0xcc | 0xd0 => {
+                take(&mut pos, 1)?;
+            }
+            0xcd | 0xd1 => {
+                take(&mut pos, 2)?;
+            }
+            0xd4 => {
+                take(&mut pos, 2)?;
+            }
+            0xd5 => {
+                take(&mut pos, 3)?;
+            }
+            0xd6 => {
+                take(&mut pos, 5)?;
+            }
+            0xd7 => {
+                take(&mut pos, 9)?;
+            }
+            0xd8 => {
+                take(&mut pos, 17)?;
+            }
+            0xdc => {
+                let b = take(&mut pos, 2)?;
+                let elems = usize::from(u16::from_be_bytes([b[0], b[1]]));
+                push_container(elems)?;
+            }
+            0xdd => {
+                let b = take(&mut pos, 4)?;
+                let elems = usize::try_from(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+                    .context("MessagePack array length overflows usize")?;
+                push_container(elems)?;
+            }
+            0xde => {
+                let b = take(&mut pos, 2)?;
+                let pairs = usize::from(u16::from_be_bytes([b[0], b[1]]));
+                push_container(pairs.checked_mul(2).context("MessagePack map length overflow")?)?;
+            }
+            0xdf => {
+                let b = take(&mut pos, 4)?;
+                let pairs = usize::try_from(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+                    .context("MessagePack map length overflows usize")?;
+                push_container(pairs.checked_mul(2).context("MessagePack map length overflow")?)?;
+            }
+        }
+    }
+    ensure!(pos == bytes.len(), "trailing bytes after MessagePack value");
     Ok(())
 }
 
@@ -3221,6 +3364,22 @@ mod tests {
             provider_put(&odin, "ghostlight.doc.v1", "deep", deep_payload).is_err(),
             "deeply nested generic payload must be rejected"
         );
+
+        // Malformed / truncated / trailing-byte generic MessagePack payloads must
+        // be rejected by `cultcache_rs::validate_msgpack_payload`.
+        for (label, bad_payload) in [
+            ("never-used 0xc1", vec![0xc1]),
+            ("truncated bin32", vec![0xc6, 0x00, 0x00, 0x00, 0x10, 0x01, 0x02]),
+            ("truncated str32", vec![0xdb, 0x00, 0x00, 0x00, 0x08, b'a', b'b']),
+            ("unclosed array", vec![0x92, 0x01]),
+            ("unclosed map", vec![0x81, 0x01]),
+            ("trailing bytes", vec![0x01, 0x02]),
+        ] {
+            assert!(
+                provider_put(&odin, "ghostlight.doc.v1", label, bad_payload).is_err(),
+                "malformed generic payload ({label}) must be rejected"
+            );
+        }
 
         // Degenerate schemas and control chars / oversized schema_id.
         let oversized_schema = format!("ghostlight.{}.v1", "a".repeat(MAX_SCHEMA_ID_BYTES));
