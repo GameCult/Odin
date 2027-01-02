@@ -772,7 +772,7 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
             decode_admitted_activation_envelope(
                 envelope,
                 &presence_key,
-                &query.incarnation.expected_projection_sha256,
+                &query.incarnation.expected_sha256,
             )
         })
         .transpose()?;
@@ -838,7 +838,7 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
                     .map(|admitted| {
                         admitted_activation_envelope(
                             &presence_key,
-                            &observed.query.incarnation.expected_projection_sha256,
+                            &observed.query.incarnation.expected_sha256,
                             admitted,
                         )
                     })
@@ -879,7 +879,7 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
         if let Some(admitted) = replacement_admitted_activation {
             replacements.push(admitted_activation_envelope(
                 &presence_key,
-                &observed.query.incarnation.expected_projection_sha256,
+                &observed.query.incarnation.expected_sha256,
                 admitted,
             )?);
         }
@@ -3603,7 +3603,7 @@ mod tests {
         let watermark_entry =
             unique_envelope(&snapshot_entries, TOPOLOGY_PUBLISHER_WATERMARK_TYPE, "consumer")?
                 .expect("consumer watermark record must exist");
-        let watermark_seq = decode_publisher_watermark("consumer", &watermark_entry.payload)?;
+        let watermark_seq = decode_publisher_watermark("consumer", watermark_entry)?;
         assert_eq!(watermark_seq, seq_before);
 
         let after_bytes = engine
