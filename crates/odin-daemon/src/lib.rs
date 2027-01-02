@@ -609,6 +609,10 @@ pub struct OdinStoreQuery {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OdinStoreSnapshot {
     pub query: OdinStoreQuery,
+    /// True only when the underlying topology store file itself was absent on
+    /// disk (not merely when this target's records were selectively deleted
+    /// from an intact store).
+    pub store_absent: bool,
     pub presence: Option<AdmittedPresence>,
     pub admitted_activation: Option<StoredAdmittedActivation>,
     pub correlation: Option<StoredCorrelation>,
@@ -676,11 +680,27 @@ impl CultCacheOdinTopologyStore {
     }
 
     fn observe_entries(&self, entries: &[CultCacheEnvelope]) {
+        // Count (type, key) multiplicity first so duplicate/ambiguous envelopes
+        // in a tampered snapshot can never poison `watermark_floor`.
+        let mut counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+        for entry in entries {
+            *counts
+                .entry((entry.r#type.as_str(), entry.key.as_str()))
+                .or_insert(0) += 1;
+        }
         let mut floors = self
             .watermark_floor
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         for entry in entries {
+            if counts
+                .get(&(entry.r#type.as_str(), entry.key.as_str()))
+                .copied()
+                .unwrap_or(0)
+                != 1
+            {
+                continue;
+            }
             if entry.r#type == TOPOLOGY_PUBLISHER_WATERMARK_TYPE {
                 if let Ok(seq) = decode_publisher_watermark(&entry.key, entry)
                     && seq > 0
@@ -713,7 +733,6 @@ impl CultCacheOdinTopologyStore {
             let Some(entries) = read_regular_file_snapshot(&self.path)? else {
                 return Ok(0);
             };
-            self.observe_entries(&entries);
             let mut legacy_max: BTreeMap<String, u64> = BTreeMap::new();
             let mut retained = Vec::with_capacity(entries.len());
             let mut removed = 0usize;
@@ -746,6 +765,7 @@ impl CultCacheOdinTopologyStore {
             if SingleFileMessagePackBackingStore::new(&self.path)
                 .compare_exchange_snapshot(&entries, &retained)?
             {
+                self.observe_entries(&retained);
                 for (target, kept) in committed_floors {
                     self.record_floor(&target, kept);
                 }
@@ -760,7 +780,9 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
     fn read(&self, mut query: OdinStoreQuery) -> Result<OdinStoreSnapshot> {
         query.dependencies.sort();
         query.dependencies.dedup();
-        let entries = read_regular_file_snapshot(&self.path)?.unwrap_or_default();
+        let raw_snapshot = read_regular_file_snapshot(&self.path)?;
+        let store_absent = raw_snapshot.is_none();
+        let entries = raw_snapshot.unwrap_or_default();
         self.observe_entries(&entries);
         let presence_key =
             presence_store_key(&query.incarnation, &query.provider_signer_identity_id);
@@ -804,6 +826,7 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
         }
         Ok(OdinStoreSnapshot {
             query,
+            store_absent,
             presence,
             admitted_activation,
             correlation,
@@ -958,9 +981,18 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
             // Also observe any existing correlation sequence for this target (including
             // sibling incarnations on pre-watermark migration) and our in-process floor
             // so a transient missing topology.cc never resets a live process back to 1.
+            let mut corr_key_counts: BTreeMap<&str, usize> = BTreeMap::new();
+            for entry in &entries {
+                if entry.r#type == OdinRuntimeTopologyCorrelationRecord::TYPE {
+                    *corr_key_counts.entry(entry.key.as_str()).or_insert(0) += 1;
+                }
+            }
             let sibling_max = entries
                 .iter()
-                .filter(|entry| entry.r#type == OdinRuntimeTopologyCorrelationRecord::TYPE)
+                .filter(|entry| {
+                    entry.r#type == OdinRuntimeTopologyCorrelationRecord::TYPE
+                        && corr_key_counts.get(entry.key.as_str()).copied().unwrap_or(0) == 1
+                })
                 .filter_map(|entry| decode_correlation_envelope(entry).ok())
                 .filter_map(|stored| decode_correlation(&stored.canonical_bytes).ok())
                 .filter(|corr| corr.target == target)
@@ -1267,35 +1299,47 @@ where
         Ok(())
     }
 
+    fn signed_correlation_admitted_activation(
+        &self,
+        observed: &OdinStoreSnapshot,
+        expected_projection_sha256: &str,
+    ) -> Option<String> {
+        observed.correlation.as_ref().and_then(|value| {
+            let (signed, unsigned) =
+                OdinRuntimeTopologyCorrelationRecord::decode_canonical_signed_payload(
+                    &value.canonical_bytes,
+                )
+                .ok()?;
+            verify_service_identity_signature_with_public_key::<
+                OdinTopologyIdentity,
+                OdinRuntimeTopologyCorrelationPurpose,
+            >(
+                self.signer.public_key(),
+                &unsigned,
+                &ServiceIdentitySignature {
+                    identity_id: signed.signer_identity_id,
+                    signature: signed.signature,
+                },
+            )
+            .ok()?;
+            if signed.expected_projection_sha256 != expected_projection_sha256
+                || !(signed.present || signed.observed_presence_publisher_sequence.is_some())
+            {
+                return None;
+            }
+            let act = signed.current_activation_sha256?;
+            is_sha256_digest(&act).then_some(act)
+        })
+    }
+
     fn correlation_proves_current_activation(
         &self,
         observed: &OdinStoreSnapshot,
         authority: &cultnet_rs::VerifiedRuntimeAuthority,
     ) -> bool {
-        observed.correlation.as_ref().is_some_and(|value| {
-            OdinRuntimeTopologyCorrelationRecord::decode_canonical_signed_payload(
-                &value.canonical_bytes,
-            )
-            .ok()
-            .is_some_and(|(signed, unsigned)| {
-                verify_service_identity_signature_with_public_key::<
-                    OdinTopologyIdentity,
-                    OdinRuntimeTopologyCorrelationPurpose,
-                >(
-                    self.signer.public_key(),
-                    &unsigned,
-                    &ServiceIdentitySignature {
-                        identity_id: signed.signer_identity_id,
-                        signature: signed.signature,
-                    },
-                )
-                .is_ok()
-                    && signed.expected_projection_sha256 == authority.expected_sha256()
-                    && signed.current_activation_sha256.as_deref()
-                        == Some(authority.activation_sha256())
-                    && (signed.present || signed.observed_presence_publisher_sequence.is_some())
-            })
-        })
+        self.signed_correlation_admitted_activation(observed, authority.expected_sha256())
+            .as_deref()
+            == Some(authority.activation_sha256())
     }
 
     /// Correlate one incarnation's Expected with any previously admitted raw
@@ -1526,11 +1570,20 @@ where
                 signature: Vec::new(),
             };
             let stored_at = rfc3339_millis(now)?;
-            let replacement_admitted_activation = if let Some(auth) = authority.as_ref()
+            // Backfill signed TOPOLOGY_ADMITTED_ACTIVATION_TYPE even when
+            // `authority == None` (e.g. boot before NTP sync or transiently
+            // expired provider anchor) whenever an Odin-signed present=true
+            // correlation on disk proves an activation was previously admitted.
+            let backfill_activation = if let Some(auth) = authority.as_ref()
                 && (replacement_presence.is_some() || proves_current_activation_for_backfill)
             {
+                Some(auth.activation_sha256().to_string())
+            } else {
+                self.signed_correlation_admitted_activation(&observed, &expected_projection_sha256)
+            };
+            let replacement_admitted_activation = if let Some(act_sha) = backfill_activation {
                 let already_recorded = observed.admitted_activation.as_ref().is_some_and(|a| {
-                    a.activation_sha256 == auth.activation_sha256()
+                    a.activation_sha256 == act_sha
                         && self
                             .verify_admitted_activation(
                                 &presence_key,
@@ -1545,7 +1598,7 @@ where
                     Some(self.sign_admitted_activation(
                         &presence_key,
                         &expected_projection_sha256,
-                        auth.activation_sha256(),
+                        &act_sha,
                         &stored_at,
                     )?)
                 }
@@ -1650,6 +1703,16 @@ where
             &observed.query.incarnation,
             &observed.query.provider_signer_identity_id,
         );
+        // Clear in-process activation provenance ONLY when the topology store
+        // file itself was genuinely absent on disk (preserving recovery after
+        // `remove_file(topology.cc)` + `refresh()` + `admit_presence()`, while
+        // keeping selective deletion / old-correlation replay blocked).
+        if observed.store_absent {
+            self.admitted_activations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
         if let Some(admitted) = observed.admitted_activation.as_ref() {
             self.verify_admitted_activation(
                 &presence_key,
@@ -1748,17 +1811,7 @@ where
                     }
                 }
                 None => {
-                    // Allow clean recovery when the store holds no presence, no
-                    // admitted_activation, and no Odin-signed correlation proving
-                    // current presence (including after a wiped topology.cc followed
-                    // by refresh() writing a present=false correlation). Refuse if
-                    // an admitted_activation record is present alongside current
-                    // activation provenance (catches E1 and E4b-4 old-activation
-                    // replay) or if an Odin-signed correlation proves current presence.
-                    if (observed.admitted_activation.is_some()
-                        && admitted_activation_proves_current)
-                        || correlation_proves_current_activation
-                    {
+                    if admitted_activation_proves_current || correlation_proves_current_activation {
                         return Err(PresenceAuthorityRefused(
                             "stored presence of the current activation is missing",
                         )
@@ -3496,6 +3549,7 @@ mod tests {
                     .clone(),
                 dependencies: Vec::new(),
             },
+            store_absent: false,
             presence: Some(stored),
             admitted_activation: None,
             correlation: None,
