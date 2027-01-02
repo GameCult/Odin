@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{File, OpenOptions};
+use std::io::Read;
 use std::net::{SocketAddr, UdpSocket};
 #[cfg(unix)]
 use std::os::fd::{FromRawFd, RawFd};
@@ -37,7 +38,8 @@ use fs2::FileExt;
 use odin_daemon::{
     AuthenticationPolicy, CultCacheIdunnProjectionSource, CultCacheOdinTopologyStore,
     IdunnProjectionSource, IncarnationRef, OdinTopologyAuthority, PresenceAuthorityRefused,
-    ProjectionUnreadable, SystemClock, read_regular_file_snapshot, regular_file_exists,
+    ProjectionLookup, ProjectionUnreadable, SystemClock, decode_presence,
+    read_regular_file_snapshot,
 };
 
 const TARGET: &str = "odin";
@@ -76,6 +78,10 @@ const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(2);
 const MAX_RECENT_WARMING_PROOFS: usize = 64;
 const WARMING_PROOF_LIFETIME_MILLIS: u64 = 60_000;
 const CAS_ATTEMPTS: usize = 8;
+const MAX_SCHEMA_ID_BYTES: usize = 256;
+const MAX_RECORD_KEY_BYTES: usize = 512;
+const MAX_MESSAGE_ID_BYTES: usize = 128;
+const MAX_FILTER_VALUES: usize = 64;
 
 type TopologyAuthority = OdinTopologyAuthority<
     CultCacheIdunnProjectionSource,
@@ -121,6 +127,7 @@ struct RuntimeState {
     topology: Option<TopologyAuthority>,
     write_lease: Option<ProcessWriteLeaseGuard>,
     write_lease_path: PathBuf,
+    write_lease_lost: RefCell<Option<String>>,
     recent_warming_proofs: VecDeque<(String, u64)>,
     publisher_sequence: u64,
     log_gate: RefCell<LogGate>,
@@ -148,10 +155,15 @@ impl CultMeshRudpSnapshotSource for SnapshotHandle {
 }
 
 impl RuntimeState {
-    fn open(options: Options, candidate: SocketAddr) -> Result<Self> {
-        let authority_material = load_runtime_authority(Path::new(&required_environment(
-            RUNTIME_BUNDLE_ENVIRONMENT,
-        )?))?;
+    fn open(
+        options: Options,
+        candidate: SocketAddr,
+        signer_descriptors: (File, File),
+    ) -> Result<Self> {
+        let authority_material = load_runtime_authority(
+            Path::new(&required_environment(RUNTIME_BUNDLE_ENVIRONMENT)?),
+            signer_descriptors,
+        )?;
         require_expected_contract(&authority_material.expected, candidate)?;
 
         let idunn_anchor = read_trust_anchor::<IdunnServiceIdentity>(&options.idunn_anchor)?;
@@ -218,6 +230,7 @@ impl RuntimeState {
             topology: None,
             write_lease: None,
             write_lease_path: PathBuf::from(required_environment(PROCESS_WRITE_LEASE_ENVIRONMENT)?),
+            write_lease_lost: RefCell::new(None),
             recent_warming_proofs: VecDeque::new(),
             publisher_sequence: store_sequence,
             log_gate: RefCell::default(),
@@ -273,12 +286,18 @@ impl RuntimeState {
             self.activated(),
             "Odin does not admit or persist provider documents before its process-write lease"
         );
+        self.require_current_write_lease()?;
         validate_raw_document_shape(&receipt.document)?;
         if receipt.document.schema_id == GAMECULT_RUNTIME_PRESENCE_HEALTH_SCHEMA {
             return self
                 .admit_presence_document(&receipt.document, receipt.received_at_unix_millis);
         }
         persist_generic_document(&self.options.store, &receipt.document)
+    }
+
+    fn retire_legacy_correlations(&self) -> Result<usize> {
+        self.require_current_write_lease()?;
+        CultCacheOdinTopologyStore::new(&self.options.store).retire_legacy_correlations()
     }
 
     /// The one admission path for a runtime-presence document, whether a
@@ -393,7 +412,7 @@ impl RuntimeState {
         record.validate()?;
         let payload = rmp_serde::to_vec(&record)?;
         ensure!(
-            rmp_serde::from_slice::<GameCultRuntimePresenceHealthRecord>(&payload)? == record,
+            decode_presence(&payload)? == record,
             "Odin runtime presence is not canonical MessagePack"
         );
         if state == "warming" {
@@ -438,49 +457,64 @@ impl RuntimeState {
     fn require_own_projection(&self) -> Result<()> {
         let path = &self.options.idunn_projection;
         match CultCacheIdunnProjectionSource::new(path)
-            .projection(&self_incarnation(&self.authority_material))
+            .lookup_projection(&self_incarnation(&self.authority_material))
         {
             Err(error) => Err(own_projection_failure(error)),
             // No file is an I/O condition (Idunn replaces it atomically, so it
             // is briefly or wrongly unreadable), not a projection that
-            // disowns Odin.
-            Ok(None) => match regular_file_exists(path) {
-                Ok(false) => Err(anyhow::Error::new(std::io::Error::from(
-                    std::io::ErrorKind::NotFound,
-                ))
-                .context(format!("Idunn's projection {} is absent", path.display()))),
-                Ok(true) => Err(PresenceAuthorityRefused(
-                    "Idunn projects no Expected for Odin's own incarnation",
-                )
-                .into()),
-                Err(error) => {
-                    let error = if error.chain().any(|cause| cause.is::<std::io::Error>()) {
-                        error.context(ProjectionUnreadable)
-                    } else {
-                        error
-                    };
-                    Err(own_projection_failure(error))
-                }
-            },
-            Ok(Some(_)) => Ok(()),
+            // disowns Odin. Decided from the single snapshot read so a
+            // transient disappearance/reappearance cannot race into a false
+            // refusal.
+            Ok(ProjectionLookup::FileAbsent) => Err(anyhow::Error::new(std::io::Error::from(
+                std::io::ErrorKind::NotFound,
+            ))
+            .context(format!("Idunn's projection {} is absent", path.display()))
+            .context(ProjectionUnreadable)),
+            Ok(ProjectionLookup::IncarnationAbsent) => Err(PresenceAuthorityRefused(
+                "Idunn projects no Expected for Odin's own incarnation",
+            )
+            .into()),
+            Ok(ProjectionLookup::Present(_)) => Ok(()),
         }
     }
 
+    fn latch_write_lease_lost(&self, reason: String) -> anyhow::Error {
+        let mut slot = self.write_lease_lost.borrow_mut();
+        let stored = slot.get_or_insert(reason).clone();
+        WriteLeaseLost(stored).into()
+    }
+
+    fn check_write_lease_lost(&self) -> Result<()> {
+        if let Some(reason) = self.write_lease_lost.borrow().as_ref() {
+            return Err(WriteLeaseLost(reason.clone()).into());
+        }
+        Ok(())
+    }
+
     fn require_current_write_lease(&self) -> Result<()> {
+        self.check_write_lease_lost()?;
         let held = self
             .write_lease
             .as_ref()
             .context("Odin has no process-write lease")?;
         // A lease Odin cannot read is a lease Odin cannot show it still holds.
-        let current = read_process_write_lease(&self.write_lease_path)
-            .map_err(|error| {
-                WriteLeaseLost(format!("Odin process-write lease is unreadable: {error:#}"))
-            })?
-            .ok_or_else(|| WriteLeaseLost("Odin process-write lease was withdrawn".into()))?;
+        let current = match read_process_write_lease(&self.write_lease_path) {
+            Ok(Some(lease)) => lease,
+            Ok(None) => {
+                return Err(
+                    self.latch_write_lease_lost("Odin process-write lease was withdrawn".into()),
+                );
+            }
+            Err(error) => {
+                return Err(self.latch_write_lease_lost(format!(
+                    "Odin process-write lease is unreadable: {error:#}"
+                )));
+            }
+        };
         if current != held.record || current.canonical_sha256()? != held.sha256 {
-            return Err(
-                WriteLeaseLost("Odin process-write lease changed after admission".into()).into(),
-            );
+            return Err(self.latch_write_lease_lost(
+                "Odin process-write lease changed after admission".into(),
+            ));
         }
         Ok(())
     }
@@ -574,6 +608,15 @@ impl RuntimeState {
             }));
         }
         let presence = decode_presence(&envelope.payload)?;
+        let now = unix_millis()?;
+        let policy = AuthenticationPolicy::default();
+        if presence.observed_at_unix_millis
+            > now.saturating_add(policy.presence_maximum_future_skew_millis)
+            || now.saturating_sub(presence.observed_at_unix_millis)
+                > policy.presence_maximum_age_millis
+        {
+            return Ok(None);
+        }
         let Some(projection) = projections.projection(&IncarnationRef::new(
             presence.target.clone(),
             presence.expected_projection_sha256.clone(),
@@ -613,17 +656,9 @@ impl RuntimeState {
     /// Log a line that a persistent fault would otherwise repeat on every pass:
     /// once per subject per minute, or as soon as its message changes.
     fn log_repeating(&self, subject: &str, message: String) {
-        if let Some(repeats) = self
-            .log_gate
+        self.log_gate
             .borrow_mut()
-            .admit(subject, &message, Instant::now())
-        {
-            if repeats == 0 {
-                eprintln!("Odin {subject}: {message}");
-            } else {
-                eprintln!("Odin {subject}: {message} ({repeats} repeats suppressed)");
-            }
-        }
+            .emit(subject, &message, Instant::now());
     }
 }
 
@@ -659,6 +694,16 @@ const REPEATED_LOG_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_LOG_SUBJECTS: usize = 1024;
 
 impl LogGate {
+    fn emit(&mut self, subject: &str, message: &str, now: Instant) {
+        if let Some(repeats) = self.admit(subject, message, now) {
+            if repeats == 0 {
+                eprintln!("Odin {subject}: {message}");
+            } else {
+                eprintln!("Odin {subject}: {message} ({repeats} repeats suppressed)");
+            }
+        }
+    }
+
     /// `Some(repeats suppressed since the last line)` when the line is to be
     /// written, `None` when it repeats one written less than the interval ago.
     fn admit(&mut self, subject: &str, message: &str, now: Instant) -> Option<u64> {
@@ -691,6 +736,10 @@ impl LogGate {
 }
 
 fn main() -> Result<()> {
+    // Capture inherited systemd signer FDs 3 and 4 FIRST, before binding any
+    // socket or opening any file, so no FD allocation in this process can ever
+    // alias FD 3 or FD 4.
+    let signer_descriptors = take_runtime_signer_descriptors()?;
     let options = parse_options(std::env::args().skip(1))?;
     let candidate: SocketAddr = required_environment(CANDIDATE_BIND_ENVIRONMENT)?
         .parse()
@@ -701,7 +750,11 @@ fn main() -> Result<()> {
     );
     let socket = UdpSocket::bind(candidate)
         .with_context(|| format!("binding Odin CultNet RUDP candidate {candidate}"))?;
-    let state = Rc::new(RefCell::new(RuntimeState::open(options, candidate)?));
+    let state = Rc::new(RefCell::new(RuntimeState::open(
+        options,
+        candidate,
+        signer_descriptors,
+    )?));
     let mut server = CultMeshRudpDocumentServer::new(
         socket,
         SinkHandle(state.clone()),
@@ -727,7 +780,7 @@ fn main() -> Result<()> {
             eprintln!("Odin stopping before activation on request");
             return Ok(());
         }
-        let progressed = poll_server(&mut server, &mut poll_failing_since)?;
+        let progressed = poll_server(&state, &mut server, &mut poll_failing_since)?;
         ensure!(
             bootstrap_started.elapsed() < BOOTSTRAP_LEASE_TIMEOUT,
             "timed out waiting for Idunn to admit Odin's exact Warming proof and grant its lease"
@@ -740,7 +793,7 @@ fn main() -> Result<()> {
     // Correlations the previous, target-keyed Odin left in this store are not
     // this contract's and would otherwise be served to the Verse as current.
     // Presence history is kept: the self publisher sequence continues from it.
-    CultCacheOdinTopologyStore::new(&state.borrow().options.store).retire_legacy_correlations()?;
+    state.borrow().retire_legacy_correlations()?;
     // Once serving, only losing the write lease ends Odin (see `survive`).
     let mut timers = ServingTimers::default();
     loop {
@@ -773,7 +826,11 @@ fn serving_pass(
     server: &mut OdinServer,
     timers: &mut ServingTimers,
 ) -> Result<bool> {
-    let progressed = poll_server(server, &mut timers.poll_failing_since)?;
+    let progressed = poll_server(state, server, &mut timers.poll_failing_since)?;
+    // If a served request (`accept_raw_document` or `raw_snapshot`) detected
+    // write-lease loss, end the serving loop immediately instead of waiting
+    // for the next timer tick.
+    state.borrow().check_write_lease_lost()?;
     if is_due(timers.last_projection_refresh, PROJECTION_REFRESH_INTERVAL) {
         let refreshed = state.borrow_mut().refresh_all_correlations();
         survive(&state.borrow(), "projection refresh", refreshed)?;
@@ -835,8 +892,15 @@ fn survive<T>(state: &RuntimeState, what: &str, result: Result<T>) -> Result<Opt
     }
 }
 
-fn poll_server(server: &mut OdinServer, failing_since: &mut Option<Instant>) -> Result<bool> {
-    settle_poll(server.poll_once(), failing_since, Instant::now())
+fn poll_server(
+    state: &Rc<RefCell<RuntimeState>>,
+    server: &mut OdinServer,
+    failing_since: &mut Option<Instant>,
+) -> Result<bool> {
+    let result = server.poll_once();
+    let state = state.borrow();
+    let mut log_gate = state.log_gate.borrow_mut();
+    settle_poll(result, failing_since, Instant::now(), &mut log_gate)
 }
 
 /// A failed poll is logged and retried. The socket failing every poll for
@@ -846,11 +910,12 @@ fn settle_poll(
     result: Result<CultMeshRudpPollOutcome>,
     failing_since: &mut Option<Instant>,
     now: Instant,
+    log_gate: &mut LogGate,
 ) -> Result<bool> {
     match result {
         Ok(outcome) => {
             *failing_since = None;
-            Ok(progress_of(outcome))
+            Ok(progress_of(outcome, log_gate, now))
         }
         Err(error) => {
             let since = *failing_since.get_or_insert(now);
@@ -858,7 +923,7 @@ fn settle_poll(
                 now.duration_since(since) < POLL_FAILURE_LIMIT,
                 "Odin's RUDP socket has failed every poll for {POLL_FAILURE_LIMIT:?}: {error:#}"
             );
-            eprintln!("Odin RUDP poll failed; retrying: {error:#}");
+            log_gate.emit("RUDP poll", &format!("failed; retrying: {error:#}"), now);
             thread::sleep(POLL_FAILURE_BACKOFF);
             Ok(false)
         }
@@ -866,16 +931,19 @@ fn settle_poll(
 }
 
 /// An application rejection ends only the offending peer's session, which the
-/// server has already done. It is logged and never ends Odin.
-fn progress_of(outcome: CultMeshRudpPollOutcome) -> bool {
+/// server has already done. It is rate-limited through `LogGate` and never ends
+/// Odin.
+fn progress_of(outcome: CultMeshRudpPollOutcome, log_gate: &mut LogGate, now: Instant) -> bool {
     match outcome {
         CultMeshRudpPollOutcome::Idle => false,
         CultMeshRudpPollOutcome::Handled => true,
         CultMeshRudpPollOutcome::ApplicationRejected(rejection) => {
-            eprintln!(
-                "Odin rejected CultMesh RUDP application message {:?} {} from {:?}: {}",
-                rejection.operation, rejection.message_id, rejection.session, rejection.reason
+            let subject = format!(
+                "rejected CultMesh RUDP {:?} from {}",
+                rejection.operation,
+                rejection.session.remote_addr.ip()
             );
+            log_gate.emit(&subject, &rejection.reason.to_string(), now);
             true
         }
     }
@@ -924,7 +992,11 @@ fn parse_options(args: impl Iterator<Item = String>) -> Result<Options> {
     Ok(options)
 }
 
-fn load_runtime_authority(bundle: &Path) -> Result<RuntimeAuthority> {
+fn load_runtime_authority(
+    bundle: &Path,
+    signer_descriptors: (impl Read, impl Read),
+) -> Result<RuntimeAuthority> {
+    let (activation_credential, provider_identity) = signer_descriptors;
     ensure!(bundle.is_absolute(), "Idunn runtime bundle is not absolute");
     let (expected_key, expected_payload) = read_single_runtime_record(
         &bundle.join("expected.cc"),
@@ -952,7 +1024,6 @@ fn load_runtime_authority(bundle: &Path) -> Result<RuntimeAuthority> {
             && activation.runtime_id == expected.runtime_id,
         "activation does not bind Odin's Expected projection"
     );
-    let (activation_credential, provider_identity) = take_runtime_signer_descriptors()?;
     let activation_signer =
         IdunnRuntimeActivationSigner::from_credential_reader(activation_credential)?;
     ensure!(
@@ -1057,8 +1128,10 @@ fn take_runtime_signer_descriptors() -> Result<(File, File)> {
         names == format!("{ACTIVATION_SIGNER_FD_NAME}:{PROVIDER_SIGNER_FD_NAME}"),
         "systemd signer descriptor names or order differ from Idunn's contract"
     );
-    // SAFETY: the exact systemd LISTEN_* contract above assigns sole ownership
-    // of descriptors 3 and 4 to this process, and this is the first FD consumer.
+    // SAFETY: `take_runtime_signer_descriptors` is called as the first action
+    // in `main()`, before binding any socket or opening any file. The exact
+    // systemd LISTEN_* contract above assigns sole ownership of descriptors 3
+    // and 4 to this process, so they cannot alias any FD opened by Odin.
     let activation = unsafe { File::from_raw_fd(SYSTEMD_LISTEN_FDS_START) };
     // SAFETY: descriptor 4 is distinct and covered by the same exact contract.
     let provider = unsafe { File::from_raw_fd(SYSTEMD_LISTEN_FDS_START + 1) };
@@ -1081,7 +1154,7 @@ fn read_trust_anchor<P: ServiceIdentityProfile>(path: &Path) -> Result<ServiceId
             && envelope.schema_id.as_deref() == Some(P::TRUST_ANCHOR_SCHEMA),
         "service trust anchor belongs to another identity profile"
     );
-    let anchor: ServiceIdentityTrustAnchor = rmp_serde::from_slice(&envelope.payload)?;
+    let anchor: ServiceIdentityTrustAnchor = cultcache_rs::decode_payload(&envelope.payload)?;
     ensure!(
         rmp_serde::to_vec(&anchor)? == envelope.payload
             && anchor.schema_version == P::TRUST_ANCHOR_SCHEMA
@@ -1275,6 +1348,7 @@ fn is_peer_document_type(document_type: &str) -> bool {
 }
 
 fn persist_generic_document(path: &Path, document: &CultNetRawDocumentRecord) -> Result<()> {
+    validate_raw_document_shape(document)?;
     let document_type = document_type_for_schema(&document.schema_id)?;
     ensure!(
         is_peer_document_type(&document_type),
@@ -1307,7 +1381,7 @@ fn persist_generic_document(path: &Path, document: &CultNetRawDocumentRecord) ->
                 r#type: document_type.clone(),
                 current,
             }],
-            &[replacement.clone()],
+            std::slice::from_ref(&replacement),
         )? {
             return Ok(());
         }
@@ -1317,8 +1391,11 @@ fn persist_generic_document(path: &Path, document: &CultNetRawDocumentRecord) ->
 
 fn document_type_for_schema(schema_id: &str) -> Result<String> {
     ensure!(
-        !schema_id.is_empty() && schema_id.trim() == schema_id,
-        "provider schema id is empty or padded"
+        !schema_id.is_empty()
+            && schema_id.len() <= MAX_SCHEMA_ID_BYTES
+            && schema_id.trim() == schema_id
+            && !schema_id.chars().any(char::is_control),
+        "provider schema id is empty, oversized, padded, or contains control characters"
     );
     let Some((prefix, version)) = schema_id.rsplit_once(".v") else {
         bail!("provider schema id has no explicit version suffix");
@@ -1329,6 +1406,15 @@ fn document_type_for_schema(schema_id: &str) -> Result<String> {
             && version.chars().all(|value| value.is_ascii_digit()),
         "provider schema id has an invalid version suffix"
     );
+    ensure!(
+        prefix.split('.').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        }),
+        "provider schema id contains empty or invalid segments"
+    );
     Ok(prefix.into())
 }
 
@@ -1336,24 +1422,18 @@ fn validate_raw_document_shape(document: &CultNetRawDocumentRecord) -> Result<()
     ensure!(
         document.payload_encoding == CultNetRawPayloadEncoding::Messagepack
             && !document.record_key.is_empty()
+            && document.record_key.len() <= MAX_RECORD_KEY_BYTES
             && document.record_key.trim() == document.record_key
+            && !document.record_key.chars().any(char::is_control)
             && !document.payload.is_empty(),
         "raw provider document has an invalid key, encoding, or payload"
     );
     document_type_for_schema(&document.schema_id)?;
+    cultcache_rs::check_payload_depth(&document.payload)
+        .context("raw provider document payload exceeds MessagePack depth limit")?;
     DateTime::parse_from_rfc3339(&document.stored_at)
         .context("raw provider document has an invalid stored_at")?;
     Ok(())
-}
-
-fn decode_presence(payload: &[u8]) -> Result<GameCultRuntimePresenceHealthRecord> {
-    let presence: GameCultRuntimePresenceHealthRecord = rmp_serde::from_slice(payload)?;
-    ensure!(
-        rmp_serde::to_vec(&presence)? == payload,
-        "runtime presence is not canonical MessagePack"
-    );
-    presence.validate()?;
-    Ok(presence)
 }
 
 /// Every incarnation Idunn currently projects, of every target, and every
@@ -1379,22 +1459,31 @@ fn incarnation_keys(path: &Path, record_type: &str) -> Result<BTreeSet<Incarnati
 
 fn validate_snapshot_filters(query: &CultMeshRudpSnapshotQuery) -> Result<()> {
     ensure!(
-        !query.message_id.is_empty() && query.message_id.trim() == query.message_id,
-        "snapshot message id is empty or padded"
+        !query.message_id.is_empty()
+            && query.message_id.len() <= MAX_MESSAGE_ID_BYTES
+            && query.message_id.trim() == query.message_id
+            && !query.message_id.chars().any(char::is_control),
+        "snapshot message id is empty, oversized, padded, or contains control characters"
     );
-    for (label, values) in [
-        ("schema", query.schema_ids.as_ref()),
-        ("record key", query.record_keys.as_ref()),
+    for (label, max_len, values) in [
+        ("schema", MAX_SCHEMA_ID_BYTES, query.schema_ids.as_ref()),
+        ("record key", MAX_RECORD_KEY_BYTES, query.record_keys.as_ref()),
     ] {
         if let Some(values) = values {
-            ensure!(!values.is_empty(), "snapshot {label} filter is empty");
+            ensure!(
+                !values.is_empty() && values.len() <= MAX_FILTER_VALUES,
+                "snapshot {label} filter is empty or oversized"
+            );
             let unique = values.iter().collect::<BTreeSet<_>>();
             ensure!(
                 unique.len() == values.len()
-                    && values
-                        .iter()
-                        .all(|value| !value.is_empty() && value.trim() == value),
-                "snapshot {label} filter is duplicated, empty, or padded"
+                    && values.iter().all(|value| {
+                        !value.is_empty()
+                            && value.len() <= max_len
+                            && value.trim() == value
+                            && !value.chars().any(char::is_control)
+                    }),
+                "snapshot {label} filter is duplicated, empty, oversized, padded, or contains control characters"
             );
         }
     }
@@ -1402,7 +1491,11 @@ fn validate_snapshot_filters(query: &CultMeshRudpSnapshotQuery) -> Result<()> {
 }
 
 fn exact_self_presence_query(query: &CultMeshRudpSnapshotQuery) -> bool {
-    query.schema_ids.as_deref() == Some(&[GAMECULT_RUNTIME_PRESENCE_HEALTH_SCHEMA.to_owned()])
+    !query.message_id.is_empty()
+        && query.message_id.len() <= MAX_MESSAGE_ID_BYTES
+        && query.message_id.trim() == query.message_id
+        && !query.message_id.chars().any(char::is_control)
+        && query.schema_ids.as_deref() == Some(&[GAMECULT_RUNTIME_PRESENCE_HEALTH_SCHEMA.to_owned()])
         && query.record_keys.as_deref() == Some(&[TARGET.to_owned()])
 }
 
@@ -1710,6 +1803,7 @@ mod tests {
             topology: None,
             write_lease: None,
             write_lease_path: lease_path.clone(),
+            write_lease_lost: RefCell::new(None),
             recent_warming_proofs: VecDeque::new(),
             publisher_sequence: 0,
             log_gate: RefCell::default(),
@@ -1887,7 +1981,11 @@ mod tests {
         ) -> Result<T> {
             let peer = thread::spawn(peer);
             while !peer.is_finished() {
-                if !poll_server(&mut self.server, &mut self.timers.poll_failing_since)? {
+                if !poll_server(
+                    &self.state,
+                    &mut self.server,
+                    &mut self.timers.poll_failing_since,
+                )? {
                     thread::sleep(IDLE_POLL_INTERVAL);
                 }
             }
@@ -1993,13 +2091,13 @@ mod tests {
         let mut frames = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(5);
         while frames.len() < puts.len() + 1 && Instant::now() < deadline {
-            if let Some(frame) = transport.receive_once()? {
-                if frame.channel_id == "schema" {
-                    frames.push(cultnet_rs::decode_cultnet_message_from_slice(
-                        &frame.payload,
-                        CultNetWireContract::CultNetSchemaV0,
-                    )?);
-                }
+            if let Some(frame) = transport.receive_once()?
+                && frame.channel_id == "schema"
+            {
+                frames.push(cultnet_rs::decode_cultnet_message_from_slice(
+                    &frame.payload,
+                    CultNetWireContract::CultNetSchemaV0,
+                )?);
             }
             transport.poll_resends()?;
         }
@@ -3012,23 +3110,285 @@ mod tests {
     fn a_failing_socket_is_retried_and_ends_odin_only_after_the_failure_limit() {
         let start = Instant::now();
         let mut since = None;
+        let mut log_gate = LogGate::default();
         let fault = || Err(anyhow::anyhow!("socket fault"));
-        assert!(!settle_poll(fault(), &mut since, start).unwrap());
+        assert!(!settle_poll(fault(), &mut since, start, &mut log_gate).unwrap());
         assert_eq!(since, Some(start));
         assert!(
             !settle_poll(
                 fault(),
                 &mut since,
-                start + POLL_FAILURE_LIMIT - Duration::from_millis(1)
+                start + POLL_FAILURE_LIMIT - Duration::from_millis(1),
+                &mut log_gate
             )
             .unwrap()
         );
         // A successful poll ends the run, so the same fault starts a new one.
-        assert!(settle_poll(Ok(CultMeshRudpPollOutcome::Handled), &mut since, start).unwrap());
+        assert!(
+            settle_poll(
+                Ok(CultMeshRudpPollOutcome::Handled),
+                &mut since,
+                start,
+                &mut log_gate
+            )
+            .unwrap()
+        );
         assert_eq!(since, None);
         let restart = start + POLL_FAILURE_LIMIT;
-        assert!(!settle_poll(fault(), &mut since, restart).unwrap());
-        assert!(settle_poll(fault(), &mut since, restart + POLL_FAILURE_LIMIT).is_err());
+        assert!(!settle_poll(fault(), &mut since, restart, &mut log_gate).unwrap());
+        assert!(settle_poll(fault(), &mut since, restart + POLL_FAILURE_LIMIT, &mut log_gate).is_err());
+    }
+
+    #[test]
+    fn accept_raw_document_and_retire_legacy_fail_when_write_lease_is_lost_and_end_serving_immediately()
+    -> Result<()> {
+        let mut odin = activated_odin()?;
+        odin.pass()?;
+        let stored_before =
+            SingleFileMessagePackBackingStore::new(&odin.store).pull_all_read_only_snapshot()?;
+
+        // Swap the lease while timers are NOT due.
+        odin.swap_lease()?;
+        odin.timers.last_projection_refresh = Some(Instant::now());
+        odin.timers.last_heartbeat = Some(Instant::now());
+
+        let err = provider_put(&odin, "ghostlight.doc.v1", "forbidden-after-lease-loss", vec![1])
+            .unwrap_err();
+        assert!(
+            err.downcast_ref::<WriteLeaseLost>().is_some(),
+            "accept_raw_document must fail with WriteLeaseLost: {err:#}"
+        );
+        assert_eq!(
+            SingleFileMessagePackBackingStore::new(&odin.store).pull_all_read_only_snapshot()?,
+            stored_before,
+            "lost lease must prevent any write to topology.cc"
+        );
+
+        // `serving_pass` must now exit immediately with WriteLeaseLost even
+        // though neither timer is due.
+        let pass_err = odin.pass().unwrap_err();
+        assert!(
+            pass_err.downcast_ref::<WriteLeaseLost>().is_some(),
+            "serving_pass must terminate immediately after lease loss on accept_raw_document: {pass_err:#}"
+        );
+
+        // `retire_legacy_correlations` must also enforce the write lease.
+        let odin2 = activated_odin()?;
+        odin2.swap_lease()?;
+        let retire_err = odin2.state.borrow().retire_legacy_correlations().unwrap_err();
+        assert!(
+            retire_err.downcast_ref::<WriteLeaseLost>().is_some(),
+            "retire_legacy_correlations must fail with WriteLeaseLost: {retire_err:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn generic_ingress_rejects_deep_payloads_degenerate_schemas_and_bad_keys() -> Result<()> {
+        let odin = activated_odin()?;
+        // Deeply nested (> 256 containers) generic MessagePack payload.
+        let mut deep_payload: Vec<u8> = std::iter::repeat_n(0x91, 300).collect();
+        deep_payload.push(0xc0);
+        assert!(
+            provider_put(&odin, "ghostlight.doc.v1", "deep", deep_payload).is_err(),
+            "deeply nested generic payload must be rejected"
+        );
+
+        // Degenerate schemas and control chars / oversized schema_id.
+        let oversized_schema = format!("ghostlight.{}.v1", "a".repeat(MAX_SCHEMA_ID_BYTES));
+        for bad_schema in [
+            "ghostlight..v1",
+            "ghostlight.a..b.v1",
+            ".ghostlight.v1",
+            "ghostlight.bad\0seg.v1",
+            "ghostlight.bad\nseg.v1",
+            "ghostlight.bad/seg.v1",
+            oversized_schema.as_str(),
+        ] {
+            assert!(
+                provider_put(&odin, bad_schema, "k", vec![1]).is_err(),
+                "schema {bad_schema:?} must be rejected"
+            );
+        }
+
+        // Control chars and oversized record_key.
+        let oversized_key = "k".repeat(MAX_RECORD_KEY_BYTES + 1);
+        for bad_key in ["bad\0key", "bad\nkey", "bad\rkey", oversized_key.as_str()] {
+            assert!(
+                provider_put(&odin, "ghostlight.doc.v1", bad_key, vec![1]).is_err(),
+                "key {bad_key:?} must be rejected"
+            );
+        }
+
+        // 25-element MessagePack presence with deep 25th element rejected cleanly.
+        let mut deep_presence = vec![0xdc, 0x00, 25];
+        deep_presence.extend(std::iter::repeat_n(0xc0, 24));
+        deep_presence.extend(std::iter::repeat_n(0x91, 1_000));
+        deep_presence.push(0xc0);
+        assert!(
+            provider_put(
+                &odin,
+                GAMECULT_RUNTIME_PRESENCE_HEALTH_SCHEMA,
+                "ghostlight",
+                deep_presence
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_filters_and_application_rejection_logging_are_bounded() {
+        let base_query = |message_id: String| CultMeshRudpSnapshotQuery {
+            session: cultmesh_rs::CultMeshRudpSessionKey {
+                remote_addr: "127.0.0.1:1".parse().unwrap(),
+                connection_id: 7,
+            },
+            message_id,
+            requested_at_unix_millis: 1,
+            schema_ids: Some(vec![GAMECULT_RUNTIME_PRESENCE_HEALTH_SCHEMA.into()]),
+            record_keys: Some(vec![TARGET.into()]),
+        };
+        let long_id = "m".repeat(MAX_MESSAGE_ID_BYTES + 1);
+        for bad_id in ["", " bad", "bad\nline", "bad\0id", long_id.as_str()] {
+            let query = base_query(bad_id.to_owned());
+            assert!(validate_snapshot_filters(&query).is_err(), "{bad_id:?}");
+            assert!(!exact_self_presence_query(&query), "{bad_id:?}");
+        }
+
+        // Repeated ApplicationRejected outcomes from the same peer IP are
+        // rate-limited through LogGate rather than flooding stderr.
+        let mut gate = LogGate::default();
+        let now = Instant::now();
+        for seq in 0..5 {
+            let outcome = CultMeshRudpPollOutcome::ApplicationRejected(
+                cultmesh_rs::CultMeshRudpApplicationRejection {
+                    session: cultmesh_rs::CultMeshRudpSessionKey {
+                        remote_addr: "127.0.0.1:4242".parse().unwrap(),
+                        connection_id: seq,
+                    },
+                    operation: cultmesh_rs::CultMeshRudpApplicationOperation::DocumentPutRaw,
+                    message_id: format!("msg-{seq}"),
+                    record_key: Some("k".into()),
+                    reason: cultmesh_rs::CultMeshRudpRejectionReason::SinkRefused(
+                        "invalid document".into(),
+                    ),
+                },
+            );
+            assert!(progress_of(outcome, &mut gate, now + Duration::from_millis(seq as u64)));
+        }
+        assert_eq!(gate.suppressed_total, 4);
+    }
+
+    #[test]
+    fn load_runtime_authority_uses_pre_captured_signer_descriptors() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let idunn_signer =
+            enroll_service_identity_at::<IdunnServiceIdentity>(&root.join("idunn.cc"))?;
+        let provider_cred_path = root.join("provider.cc");
+        let provider_signer =
+            enroll_service_identity_at::<GameCultProviderHealthIdentity>(&provider_cred_path)?;
+        let expected = IdunnExpectedIncarnationRecord {
+            schema_version: IDUNN_EXPECTED_INCARNATION_SCHEMA.into(),
+            target: TARGET.into(),
+            plan_id: digest('1'),
+            incarnation_id: "odin/generation-1".into(),
+            sealed_release_id: digest('2'),
+            source_repository: "github.com/GameCult/Odin".into(),
+            source_revision: "3".repeat(40),
+            recipe_sha256: digest('4'),
+            runtime_id: "odin-runtime".into(),
+            expected_signer_identity_id: provider_signer.entry().identity_id.clone(),
+            health_contract: HEALTH_CONTRACT.into(),
+            artifact_sha256: digest('5'),
+            state_schema_generation: Some(STATE_SCHEMA_GENERATION.into()),
+            state_contract_sha256: Some(STATE_CONTRACT_SHA256.into()),
+            write_lease_required: true,
+            route: Some(IdunnExpectedRoute {
+                route_id: "odin-route".into(),
+                transport: "rudp".into(),
+                stable_endpoint: "rudp://odin.internal:1000".into(),
+                candidate_endpoint: "rudp://127.0.0.1:17777".into(),
+            }),
+            capabilities: vec![IdunnExpectedCapability {
+                capability: RENDEZVOUS_CAPABILITY.into(),
+                schema: RENDEZVOUS_SCHEMA.into(),
+                compatibility: RENDEZVOUS_COMPATIBILITY.into(),
+                minimum_capacity: 1,
+            }],
+            dependencies: Vec::new(),
+        };
+        let now = unix_millis()?;
+        let launch =
+            IdunnRuntimeActivationLaunch::issue(&expected, digest('7'), now - 20, &idunn_signer)?;
+        let activation = launch.activation().clone();
+        let mut activation_cred = Vec::new();
+        launch.write_credential(&mut activation_cred)?;
+        let provider_cred = std::fs::read(&provider_cred_path)?;
+
+        let bundle = root.join("bundle");
+        std::fs::create_dir(&bundle)?;
+        write_single_record(
+            &bundle.join("expected.cc"),
+            CultCacheEnvelope {
+                key: TARGET.into(),
+                r#type: IdunnExpectedIncarnationRecord::TYPE.into(),
+                payload: expected.canonical_bytes()?,
+                stored_at: rfc3339_millis(now - 30)?,
+                schema_id: Some(IDUNN_EXPECTED_INCARNATION_SCHEMA.into()),
+            },
+        )?;
+        write_single_record(
+            &bundle.join("activation.cc"),
+            CultCacheEnvelope {
+                key: TARGET.into(),
+                r#type: IdunnRuntimeActivationRecord::TYPE.into(),
+                payload: activation.canonical_bytes()?,
+                stored_at: rfc3339_millis(activation.issued_at_unix_millis)?,
+                schema_id: Some(IDUNN_RUNTIME_ACTIVATION_SCHEMA.into()),
+            },
+        )?;
+
+        // Bind a UDP socket BEFORE calling `load_runtime_authority` to prove
+        // `load_runtime_authority` consumes the pre-captured descriptors and
+        // never reaches for raw FD 3/4.
+        let _socket = UdpSocket::bind("127.0.0.1:0")?;
+        let loaded = load_runtime_authority(
+            &bundle,
+            (activation_cred.as_slice(), provider_cred.as_slice()),
+        )?;
+        assert_eq!(loaded.expected, expected);
+        assert_eq!(loaded.activation, activation);
+        Ok(())
+    }
+
+    #[test]
+    fn require_own_projection_distinguishes_absent_file_from_missing_incarnation_in_one_read()
+    -> Result<()> {
+        let odin = activated_odin()?;
+        let projection_path = odin.state.borrow().options.idunn_projection.clone();
+
+        // Missing file -> retryable ProjectionUnreadable (NOT PresenceAuthorityRefused).
+        std::fs::remove_file(&projection_path)?;
+        let absent_err = odin.state.borrow().require_own_projection().unwrap_err();
+        assert!(
+            absent_err.downcast_ref::<ProjectionUnreadable>().is_some(),
+            "{absent_err:#}"
+        );
+        assert!(
+            absent_err
+                .downcast_ref::<PresenceAuthorityRefused>()
+                .is_none(),
+            "{absent_err:#}"
+        );
+
+        // Present file omitting Odin's incarnation -> fatal PresenceAuthorityRefused.
+        SingleFileMessagePackBackingStore::new(&projection_path)
+            .compare_exchange_snapshot(&[], &[])?;
+        let missing_incarnation_err = odin.state.borrow().require_own_projection().unwrap_err();
+        assert_refused(&missing_incarnation_err);
+        Ok(())
     }
 
     #[test]
