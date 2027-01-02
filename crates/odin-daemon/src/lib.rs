@@ -628,14 +628,59 @@ pub struct CultCacheOdinTopologyStore {
 
 impl CultCacheOdinTopologyStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self {
+        let store = Self {
             path: path.into(),
             watermark_floor: std::sync::Mutex::new(BTreeMap::new()),
+        };
+        if let Ok(Some(entries)) = read_regular_file_snapshot(&store.path) {
+            store.observe_entries(&entries);
         }
+        store
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    fn record_floor(&self, target: &str, sequence: u64) {
+        if sequence == 0 {
+            return;
+        }
+        let mut floors = self
+            .watermark_floor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        floors
+            .entry(target.to_string())
+            .and_modify(|v| *v = (*v).max(sequence))
+            .or_insert(sequence);
+    }
+
+    fn observe_entries(&self, entries: &[CultCacheEnvelope]) {
+        let mut floors = self
+            .watermark_floor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for entry in entries {
+            if entry.r#type == TOPOLOGY_PUBLISHER_WATERMARK_TYPE {
+                if let Ok(seq) = decode_publisher_watermark(&entry.key, &entry.payload)
+                    && seq > 0
+                {
+                    floors
+                        .entry(entry.key.clone())
+                        .and_modify(|v| *v = (*v).max(seq))
+                        .or_insert(seq);
+                }
+            } else if entry.r#type == OdinRuntimeTopologyCorrelationRecord::TYPE
+                && let Ok(corr) = decode_correlation(&entry.payload)
+                && corr.publisher_sequence > 0
+            {
+                floors
+                    .entry(corr.target)
+                    .and_modify(|v| *v = (*v).max(corr.publisher_sequence))
+                    .or_insert(corr.publisher_sequence);
+            }
+        }
     }
 
     /// Remove every correlation not keyed by an incarnation. Those were written
@@ -648,17 +693,49 @@ impl CultCacheOdinTopologyStore {
             let Some(entries) = read_regular_file_snapshot(&self.path)? else {
                 return Ok(0);
             };
-            let retained = entries
-                .iter()
-                .filter(|entry| {
-                    !(entry.r#type == OdinRuntimeTopologyCorrelationRecord::TYPE
-                        && IncarnationRef::parse_key(&entry.key).is_none())
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            let removed = entries.len() - retained.len();
+            self.observe_entries(&entries);
+            let mut legacy_max: BTreeMap<String, u64> = BTreeMap::new();
+            let mut retained = Vec::with_capacity(entries.len());
+            let mut removed = 0usize;
+            for entry in &entries {
+                if entry.r#type == OdinRuntimeTopologyCorrelationRecord::TYPE
+                    && IncarnationRef::parse_key(&entry.key).is_none()
+                {
+                    if let Ok(corr) = decode_correlation(&entry.payload) {
+                        legacy_max
+                            .entry(corr.target)
+                            .and_modify(|v| *v = (*v).max(corr.publisher_sequence))
+                            .or_insert(corr.publisher_sequence);
+                    }
+                    removed += 1;
+                } else {
+                    retained.push(entry.clone());
+                }
+            }
             if removed == 0 {
                 return Ok(0);
+            }
+            // Atomically preserve retired legacy publisher sequences in each
+            // target's watermark record so subsequent reservations never reset to 1.
+            let stored_at = Utc::now().to_rfc3339();
+            for (target, legacy_seq) in legacy_max {
+                if legacy_seq == 0 {
+                    continue;
+                }
+                let existing_idx = retained.iter().position(|entry| {
+                    entry.r#type == TOPOLOGY_PUBLISHER_WATERMARK_TYPE && entry.key == target
+                });
+                let existing_seq = existing_idx
+                    .and_then(|idx| decode_publisher_watermark(&target, &retained[idx].payload).ok())
+                    .unwrap_or(0);
+                if legacy_seq > existing_seq {
+                    let wm = publisher_watermark_envelope(&target, legacy_seq, &stored_at)?;
+                    match existing_idx {
+                        Some(idx) => retained[idx] = wm,
+                        None => retained.push(wm),
+                    }
+                }
+                self.record_floor(&target, legacy_seq.max(existing_seq));
             }
             if SingleFileMessagePackBackingStore::new(&self.path)
                 .compare_exchange_snapshot(&entries, &retained)?
@@ -675,6 +752,7 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
         query.dependencies.sort();
         query.dependencies.dedup();
         let entries = read_regular_file_snapshot(&self.path)?.unwrap_or_default();
+        self.observe_entries(&entries);
         let presence_key =
             presence_store_key(&query.incarnation, &query.provider_signer_identity_id);
         let presence = unique_envelope(
@@ -769,8 +847,14 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
         {
             std::fs::create_dir_all(parent)?;
         }
-        SingleFileMessagePackBackingStore::new(&self.path)
-            .compare_exchange(&conditions.into_values().collect::<Vec<_>>(), &replacements)
+        let swapped = SingleFileMessagePackBackingStore::new(&self.path)
+            .compare_exchange(&conditions.into_values().collect::<Vec<_>>(), &replacements)?;
+        if swapped
+            && let Ok(corr) = decode_correlation(&replacement_correlation.canonical_bytes)
+        {
+            self.record_floor(&corr.target, corr.publisher_sequence);
+        }
+        Ok(swapped)
     }
 
     fn withdraw_correlation(&self, incarnation: &IncarnationRef) -> Result<()> {
@@ -779,6 +863,7 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
             let Some(entries) = read_regular_file_snapshot(&self.path)? else {
                 return Ok(());
             };
+            self.observe_entries(&entries);
             let current =
                 unique_envelope(&entries, OdinRuntimeTopologyCorrelationRecord::TYPE, &key)?;
             let Some(current) = current else {
@@ -801,6 +886,7 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
     fn reserve_publisher_sequence(&self, target: &str, prior: u64) -> Result<u64> {
         for _ in 0..CAS_ATTEMPTS {
             let entries = read_regular_file_snapshot(&self.path)?.unwrap_or_default();
+            self.observe_entries(&entries);
             let current = unique_envelope(&entries, TOPOLOGY_PUBLISHER_WATERMARK_TYPE, target)?;
             let stored = current
                 .map(|envelope| decode_publisher_watermark(target, &envelope.payload))
@@ -1305,9 +1391,11 @@ where
             // refused (fail-closed).
             let same_publisher = match observed.presence.as_ref() {
                 Some(stored) => {
-                    let claims_current_witness =
+                    let claims_current_activation =
                         decode_presence(&stored.canonical_bytes).is_ok_and(|record| {
                             record.activation_witness_sha256 == authority.activation_sha256()
+                                || record.activation_signer_identity_id
+                                    == authority.activation().activation_signer_identity_id
                         });
                     // Cryptographically authenticate under the current activation
                     // signer first so disagreement-bearing claims (mismatched
@@ -1320,7 +1408,7 @@ where
                         self.presence_context(stored.trusted_received_at_unix_millis),
                     ) {
                         Ok(authenticated) => Some(authenticated),
-                        Err(error) if claims_current_witness => {
+                        Err(error) if claims_current_activation => {
                             return Err(error).context(PresenceAuthorityRefused(
                                 "stored presence of the current activation no longer authenticates",
                             ));

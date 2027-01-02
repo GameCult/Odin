@@ -1137,7 +1137,7 @@ fn read_single_runtime_record(
 
 #[cfg(unix)]
 fn validate_inherited_signer_fd(fd: std::os::fd::RawFd, label: &str) -> Result<()> {
-    // SAFETY: fcntl(F_GETFD / F_SETFD / F_GETFL) and fstat on an integer fd
+    // SAFETY: fcntl(F_GETFD / F_SETFD / F_GETFL), fstat, and poll on an integer fd
     // do not assume ownership; an unopened fd returns -1 / EBADF safely.
     let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
     ensure!(
@@ -1151,7 +1151,17 @@ fn validate_inherited_signer_fd(fd: std::os::fd::RawFd, label: &str) -> Result<(
     );
     let status_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     ensure!(
-        status_flags != -1 && (status_flags & libc::O_ACCMODE) != libc::O_WRONLY,
+        status_flags != -1,
+        "failed to inspect flags on systemd signer descriptor {label} (fd {fd})"
+    );
+    #[cfg(target_os = "linux")]
+    ensure!(
+        (status_flags & libc::O_PATH) == 0,
+        "systemd signer descriptor {label} (fd {fd}) must not be opened with O_PATH"
+    );
+    let accmode = status_flags & libc::O_ACCMODE;
+    ensure!(
+        accmode == libc::O_RDONLY || accmode == libc::O_RDWR,
         "systemd signer descriptor {label} (fd {fd}) is not readable"
     );
     let mut stat_buf: libc::stat = unsafe { std::mem::zeroed() };
@@ -1165,6 +1175,24 @@ fn validate_inherited_signer_fd(fd: std::os::fd::RawFd, label: &str) -> Result<(
         file_type == libc::S_IFREG || file_type == libc::S_IFIFO,
         "systemd signer descriptor {label} (fd {fd}) must be a regular file or pipe"
     );
+    if file_type == libc::S_IFIFO {
+        // An O_RDWR FIFO keeps its own write end open (self-deadlocking read_to_end),
+        // and an O_RDONLY pipe with a live writer blocks startup indefinitely until EOF.
+        ensure!(
+            accmode == libc::O_RDONLY,
+            "systemd signer pipe descriptor {label} (fd {fd}) must be opened read-only"
+        );
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let poll_res = unsafe { libc::poll(&mut pfd, 1, 0) };
+        ensure!(
+            poll_res >= 0 && (pfd.revents & libc::POLLHUP) != 0,
+            "systemd signer pipe descriptor {label} (fd {fd}) still has an open writer"
+        );
+    }
     Ok(())
 }
 
@@ -1186,7 +1214,10 @@ fn take_runtime_signer_descriptors() -> Result<(File, File)> {
     // ownership so stale LISTEN_* env vars can never alias FD 3 with a socket
     // or trigger an I/O-safety SIGABRT.
     ensure!(
-        !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) && pid != "0",
+        !pid.is_empty()
+            && !pid.starts_with('0')
+            && pid.bytes().all(|b| b.is_ascii_digit())
+            && pid.parse::<libc::pid_t>().is_ok_and(|p| p > 0),
         "systemd passed an invalid listener pid"
     );
     ensure!(count == "2", "Odin requires exactly two signer descriptors");
