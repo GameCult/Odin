@@ -2990,7 +2990,7 @@ mod tests {
                 .is_some()
         );
 
-        std::fs::remove_file(&world.projection_path)?;
+        world.withdraw_projection(&service.incarnation()?)?;
         assert!(
             engine
                 .current_signed_correlation(&service.incarnation()?)?
@@ -3003,6 +3003,41 @@ mod tests {
             entry.r#type == GameCultRuntimePresenceHealthRecord::TYPE && entry.payload == presence
         }));
         assert!(!entries.iter().any(|entry| {
+            entry.r#type == OdinRuntimeTopologyCorrelationRecord::TYPE
+                && entry.key.starts_with("ghostlight@")
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn absent_projection_file_preserves_existing_correlation_and_returns_unreadable() -> Result<()>
+    {
+        let world = TestWorld::new()?;
+        let service = world.service("ghostlight", Vec::new(), false)?;
+        let presence = service.signed_presence(1, |_| {})?;
+        let engine = world.engine(NOW);
+        engine.admit_presence("ghostlight", &presence, NOW)?;
+        assert!(
+            engine
+                .current_signed_correlation(&service.incarnation()?)?
+                .is_some()
+        );
+
+        std::fs::remove_file(&world.projection_path)?;
+        let err = engine
+            .current_signed_correlation(&service.incarnation()?)
+            .expect_err("absent projection file must be treated as transient unreadable");
+        assert!(
+            matches!(err.downcast_ref::<OdinError>(), Some(OdinError::ProjectionUnreadable)),
+            "expected OdinError::ProjectionUnreadable, got {err:?}"
+        );
+
+        let entries = SingleFileMessagePackBackingStore::new(&world.topology_path)
+            .pull_all_read_only_snapshot()?;
+        assert!(entries.iter().any(|entry| {
+            entry.r#type == GameCultRuntimePresenceHealthRecord::TYPE && entry.payload == presence
+        }));
+        assert!(entries.iter().any(|entry| {
             entry.r#type == OdinRuntimeTopologyCorrelationRecord::TYPE
                 && entry.key.starts_with("ghostlight@")
         }));
