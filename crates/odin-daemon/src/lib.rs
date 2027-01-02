@@ -167,24 +167,19 @@ pub trait IdunnProjectionSource {
     /// Every incarnation Idunn currently projects for one target.
     fn projections(&self, target: &str) -> Result<Vec<IdunnRuntimeProjection>>;
 
-    /// One exact incarnation, or `None` when Idunn projects nothing for it.
-    fn projection(&self, incarnation: &IncarnationRef) -> Result<Option<IdunnRuntimeProjection>> {
-        for projection in self.projections(&incarnation.target)? {
-            if projection.expected.canonical_sha256()? == incarnation.expected_sha256 {
-                return Ok(Some(projection));
-            }
-        }
-        Ok(None)
-    }
-
     /// Distinguishes an absent projection file (transient I/O) from a present
     /// projection file that no longer projects `incarnation` (authoritative
-    /// withdrawal).
-    fn lookup_projection_state(&self, incarnation: &IncarnationRef) -> Result<ProjectionLookup> {
-        Ok(match self.projection(incarnation)? {
-            Some(projection) => ProjectionLookup::Present(Box::new(projection)),
-            None => ProjectionLookup::IncarnationAbsent,
-        })
+    /// withdrawal). Required on every implementation so callers never silently
+    /// collapse `FileAbsent` into `IncarnationAbsent`.
+    fn lookup_projection_state(&self, incarnation: &IncarnationRef) -> Result<ProjectionLookup>;
+
+    /// One exact incarnation, or `None` when Idunn projects nothing for it or
+    /// the projection file is absent.
+    fn projection(&self, incarnation: &IncarnationRef) -> Result<Option<IdunnRuntimeProjection>> {
+        match self.lookup_projection_state(incarnation)? {
+            ProjectionLookup::FileAbsent | ProjectionLookup::IncarnationAbsent => Ok(None),
+            ProjectionLookup::Present(projection) => Ok(Some(*projection)),
+        }
     }
 }
 
@@ -270,16 +265,60 @@ impl IdunnProjectionSource for CultCacheIdunnProjectionSource {
     /// Only the named incarnation's own records are decoded: an undecodable
     /// record under another incarnation's key is that incarnation's fault, and
     /// never makes this one unreadable.
-    fn projection(&self, incarnation: &IncarnationRef) -> Result<Option<IdunnRuntimeProjection>> {
-        match self.lookup_projection(incarnation)? {
-            ProjectionLookup::FileAbsent | ProjectionLookup::IncarnationAbsent => Ok(None),
-            ProjectionLookup::Present(projection) => Ok(Some(*projection)),
-        }
-    }
-
     fn lookup_projection_state(&self, incarnation: &IncarnationRef) -> Result<ProjectionLookup> {
         self.lookup_projection(incarnation)
     }
+}
+
+/// Open `path` strictly as a non-symlink regular file without TOCTOU between
+/// metadata inspection and opening. Returns `Ok(None)` exclusively on
+/// `ErrorKind::NotFound`.
+fn open_verified_regular_file(path: &Path) -> Result<Option<std::fs::File>> {
+    for _ in 0..3 {
+        let link_meta = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(
+                    anyhow::Error::new(error).context(format!("inspecting {}", path.display()))
+                );
+            }
+        };
+        ensure!(
+            link_meta.file_type().is_file(),
+            "path {} is not a regular file",
+            path.display()
+        );
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(
+                    anyhow::Error::new(error).context(format!("opening {}", path.display()))
+                );
+            }
+        };
+        let fd_meta = file
+            .metadata()
+            .map_err(|error| anyhow::Error::new(error).context(format!("statting {}", path.display())))?;
+        ensure!(
+            fd_meta.file_type().is_file(),
+            "path {} is not a regular file",
+            path.display()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (link_meta.dev(), link_meta.ino()) != (fd_meta.dev(), fd_meta.ino()) {
+                continue;
+            }
+        }
+        return Ok(Some(file));
+    }
+    Err(anyhow::Error::new(std::io::Error::new(
+        std::io::ErrorKind::Interrupted,
+        format!("path {} was replaced concurrently during open", path.display()),
+    )))
 }
 
 /// Returns `Ok(false)` only when `symlink_metadata(path)` reports
@@ -304,15 +343,39 @@ pub fn regular_file_exists(path: &Path) -> Result<bool> {
 
 /// Reads `path` as a snapshot only when `path` is a regular file. Returns
 /// `Ok(None)` exclusively on `ErrorKind::NotFound`.
+///
+/// On Linux, decodes directly from `/proc/self/fd/<fd>` of the verified open
+/// regular-file inode so a concurrent unlink+recreate or symlink swap cannot
+/// race into a fabricated empty snapshot or follow a symlink.
 pub fn read_regular_file_snapshot(path: &Path) -> Result<Option<Vec<CultCacheEnvelope>>> {
-    if !regular_file_exists(path)? {
+    let Some(file) = open_verified_regular_file(path)? else {
         return Ok(None);
+    };
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let fd_path = format!("/proc/self/fd/{}", file.as_raw_fd());
+        let entries =
+            SingleFileMessagePackBackingStore::new(&fd_path).pull_all_read_only_snapshot()?;
+        drop(file);
+        Ok(Some(entries))
     }
-    let entries = SingleFileMessagePackBackingStore::new(path).pull_all_read_only_snapshot()?;
-    if entries.is_empty() && !regular_file_exists(path)? {
-        return Ok(None);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let entries = SingleFileMessagePackBackingStore::new(path).pull_all_read_only_snapshot()?;
+        if entries.is_empty() && !regular_file_exists(path)? {
+            drop(file);
+            return Ok(None);
+        }
+        drop(file);
+        Ok(Some(entries))
     }
-    Ok(Some(entries))
+}
+
+fn file_absent_unreadable_error() -> anyhow::Error {
+    anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::NotFound))
+        .context("Idunn projection file is absent; preserving existing correlations")
+        .context(ProjectionUnreadable)
 }
 
 impl CultCacheIdunnProjectionSource {
@@ -788,11 +851,7 @@ where
                 self.store.withdraw_correlation(incarnation)?;
                 Ok(None)
             }
-            ProjectionLookup::FileAbsent => Err(anyhow::Error::new(std::io::Error::from(
-                std::io::ErrorKind::NotFound,
-            ))
-            .context("Idunn projection file is absent; preserving existing correlations")
-            .context(ProjectionUnreadable)),
+            ProjectionLookup::FileAbsent => Err(file_absent_unreadable_error()),
         }
     }
 
@@ -814,10 +873,13 @@ where
             "runtime presence names another target than its document key"
         );
         let incarnation = IncarnationRef::new(target, claimed.expected_projection_sha256.clone());
-        let projection = self
-            .projections
-            .projection(&incarnation)?
-            .context("runtime presence has no current Expected projection for its incarnation")?;
+        let projection = match self.projections.lookup_projection_state(&incarnation)? {
+            ProjectionLookup::Present(projection) => *projection,
+            ProjectionLookup::IncarnationAbsent => {
+                bail!("runtime presence has no current Expected projection for its incarnation")
+            }
+            ProjectionLookup::FileAbsent => return Err(file_absent_unreadable_error()),
+        };
         self.reconcile(
             projection,
             Some((canonical_presence, trusted_received_at_unix_millis)),
@@ -1288,10 +1350,23 @@ where
                 };
                 let provider_incarnation =
                     IncarnationRef::new(provider_id, provider_expected_sha256);
-                let Ok(Some(provider_projection)) =
-                    self.projections.projection(&provider_incarnation)
-                else {
-                    return Ok(evidence);
+                let provider_projection = match self
+                    .projections
+                    .lookup_projection_state(&provider_incarnation)
+                {
+                    Ok(ProjectionLookup::Present(projection)) => *projection,
+                    Ok(ProjectionLookup::IncarnationAbsent) => return Ok(evidence),
+                    Ok(ProjectionLookup::FileAbsent) => {
+                        return Err(file_absent_unreadable_error());
+                    }
+                    Err(error)
+                        if error
+                            .chain()
+                            .any(|cause| cause.is::<ProjectionUnreadable>()) =>
+                    {
+                        return Err(error);
+                    }
+                    Err(_) => return Ok(evidence),
                 };
                 if provider_projection.validate().is_err() {
                     return Ok(evidence);
@@ -3041,6 +3116,92 @@ mod tests {
             entry.r#type == OdinRuntimeTopologyCorrelationRecord::TYPE
                 && entry.key.starts_with("ghostlight@")
         }));
+
+        // admit_presence also classifies FileAbsent as ProjectionUnreadable.
+        let admit_err = engine
+            .admit_presence("ghostlight", &presence, NOW + 1)
+            .expect_err("admit_presence on absent projection file must return ProjectionUnreadable");
+        assert!(
+            admit_err.is::<ProjectionUnreadable>(),
+            "expected ProjectionUnreadable from admit_presence, got {admit_err:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dependency_file_absent_aborts_reconcile_without_degrading_or_burning_watermark() -> Result<()>
+    {
+        struct ProviderFileAbsentSource {
+            inner: CultCacheIdunnProjectionSource,
+            provider_target: String,
+        }
+        impl IdunnProjectionSource for ProviderFileAbsentSource {
+            fn projections(&self, target: &str) -> Result<Vec<IdunnRuntimeProjection>> {
+                self.inner.projections(target)
+            }
+            fn lookup_projection_state(
+                &self,
+                incarnation: &IncarnationRef,
+            ) -> Result<ProjectionLookup> {
+                if incarnation.target == self.provider_target {
+                    return Ok(ProjectionLookup::FileAbsent);
+                }
+                self.inner.lookup_projection_state(incarnation)
+            }
+        }
+
+        let world = TestWorld::new()?;
+        let provider = world.service("provider", Vec::new(), false)?;
+        let dep = IdunnExpectedDependency {
+            kind: "required".into(),
+            capability: "data".into(),
+            schema: "data.v1".into(),
+            compatibility: "v1".into(),
+            minimum_capacity: 1,
+            startup: "before-promotion".into(),
+            provider_id: Some("provider".into()),
+            provider_authority: Some("managed-incarnation".into()),
+            provider_expected_projection_sha256: Some(
+                provider.projection.expected.canonical_sha256()?,
+            ),
+            provider_endpoint: None,
+        };
+        let consumer = world.service("consumer", vec![dep], false)?;
+        let engine = world.engine(NOW);
+        let p_pres = provider.signed_presence(1, |_| {})?;
+        let c_pres = consumer.signed_presence(1, |_| {})?;
+        engine.admit_presence("provider", &p_pres, NOW)?;
+        let ready_bytes = engine.admit_presence("consumer", &c_pres, NOW)?;
+        let ready_before = decode_signed(&ready_bytes)?;
+        assert!(ready_before.ready);
+        let seq_before = ready_before.publisher_sequence;
+
+        let flaky_engine = OdinTopologyAuthority::new(
+            ProviderFileAbsentSource {
+                inner: CultCacheIdunnProjectionSource::new(&world.projection_path),
+                provider_target: "provider".into(),
+            },
+            CultCacheOdinTopologyStore::new(&world.topology_path),
+            &world.odin_signer,
+            FixedClock(NOW + 10),
+            world.idunn_anchor.clone(),
+            AuthenticationPolicy::default(),
+        );
+        let err = flaky_engine
+            .refresh(&consumer.incarnation()?)
+            .expect_err("transient FileAbsent on dependency must abort reconcile");
+        assert!(
+            err.is::<ProjectionUnreadable>(),
+            "expected ProjectionUnreadable, got {err:?}"
+        );
+
+        // Stored ready correlation and publisher watermark must remain untouched.
+        let after_bytes = engine
+            .current_signed_correlation(&consumer.incarnation()?)?
+            .expect("consumer correlation must remain stored");
+        let after = decode_signed(&after_bytes)?;
+        assert!(after.ready);
+        assert_eq!(after.publisher_sequence, seq_before);
         Ok(())
     }
 
