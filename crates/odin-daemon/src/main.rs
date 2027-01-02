@@ -453,7 +453,14 @@ impl RuntimeState {
                     "Idunn projects no Expected for Odin's own incarnation",
                 )
                 .into()),
-                Err(error) => Err(own_projection_failure(error)),
+                Err(error) => {
+                    let error = if error.chain().any(|cause| cause.is::<std::io::Error>()) {
+                        error.context(ProjectionUnreadable)
+                    } else {
+                        error
+                    };
+                    Err(own_projection_failure(error))
+                }
             },
             Ok(Some(_)) => Ok(()),
         }

@@ -187,10 +187,11 @@ fn endpoint_looks_like_socket(endpoint: &str) -> bool {
     }
     let authority = match endpoint.split_once("://") {
         Some((scheme, rest)) => {
-            if scheme.is_empty() {
+            if !is_valid_scheme(scheme) {
                 return false;
             }
-            rest
+            let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            &rest[..end]
         }
         None => endpoint,
     };
@@ -198,6 +199,7 @@ fn endpoint_looks_like_socket(endpoint: &str) -> bool {
         return false;
     };
     if host.is_empty()
+        || host.contains(['/', '?', '#'])
         || port.is_empty()
         || !port.bytes().all(|byte| byte.is_ascii_digit())
         || !port.parse::<u16>().is_ok_and(|parsed_port| parsed_port != 0)
@@ -217,6 +219,15 @@ fn endpoint_looks_like_socket(endpoint: &str) -> bool {
         return host.parse::<std::net::Ipv4Addr>().is_ok();
     }
     true
+}
+
+fn is_valid_scheme(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
 }
 
 fn dedupe_endpoint_matches(mut matches: Vec<OdinEndpointMatch>) -> Vec<OdinEndpointMatch> {
@@ -366,6 +377,11 @@ mod tests {
         assert!(endpoint_looks_like_socket("rudp://198.51.100.66:17888"));
         assert!(endpoint_looks_like_socket("[::1]:17888"));
         assert!(endpoint_looks_like_socket("starfire.local:17888"));
+        assert!(endpoint_looks_like_socket("https://host:8443/path"));
+        assert!(endpoint_looks_like_socket("https://[::1]:8443/path"));
+        assert!(endpoint_looks_like_socket("https://host:8443?q=1"));
+        assert!(endpoint_looks_like_socket("https://host:8443#frag"));
+        assert!(endpoint_looks_like_socket("coap+tcp://host:5683"));
 
         for bad in [
             "198.51.100.66:+80",
@@ -380,6 +396,12 @@ mod tests {
             "rudp://:80",
             ":80",
             "://host:80",
+            "a/b://host:80",
+            "1http://host:80",
+            "http://foo/bar:80",
+            "foo/bar:80",
+            "foo?bar:80",
+            "foo#bar:80",
         ] {
             assert!(
                 !endpoint_looks_like_socket(bad),
