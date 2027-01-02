@@ -41,17 +41,6 @@ the state contracts named by its public provider surface. Odin registers that
 envelope so it can persist and return the provider-owned catalog; it does not
 register every private Ghostlight receipt, transition, or simulation schema.
 
-## Typed access discovery
-
-Odin persists only document schemas it has registered. That is a deliberate
-typed-store boundary, not a license to accept anonymous blobs and hope later
-code understands them. The live Yggdrasil body at
-`b4f9a2e95f0b41cebdeddc49223781d1d3c7b42a` registers Heimdall's provider,
-command-boundary, Eve-plugin, and transport-profile documents. Heimdall owns
-their contents; Odin owns catalog acceptance and exact retrieval. Sensitive
-auth commands and claims travel directly between the consuming app and
-Heimdall, never through Odin.
-
 ## Gjallar
 
 Gjallar is the herald composition daemon that runs beside Odin and Idunn on
