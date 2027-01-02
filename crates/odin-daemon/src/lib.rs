@@ -812,7 +812,7 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
             let sibling_max = entries
                 .iter()
                 .filter(|entry| entry.r#type == OdinRuntimeTopologyCorrelationRecord::TYPE)
-                .filter_map(|entry| decode_correlation_envelope(entry).ok())
+                .filter_map(|entry| decode_correlation(&entry.payload).ok())
                 .filter(|corr| corr.target == target)
                 .map(|corr| corr.publisher_sequence)
                 .max()
