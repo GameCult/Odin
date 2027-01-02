@@ -3028,8 +3028,8 @@ mod tests {
             .current_signed_correlation(&service.incarnation()?)
             .expect_err("absent projection file must be treated as transient unreadable");
         assert!(
-            matches!(err.downcast_ref::<OdinError>(), Some(OdinError::ProjectionUnreadable)),
-            "expected OdinError::ProjectionUnreadable, got {err:?}"
+            err.is::<ProjectionUnreadable>(),
+            "expected ProjectionUnreadable, got {err:?}"
         );
 
         let entries = SingleFileMessagePackBackingStore::new(&world.topology_path)
