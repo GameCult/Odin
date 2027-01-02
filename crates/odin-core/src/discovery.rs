@@ -21,18 +21,12 @@ pub struct OdinEndpointMatch {
 pub fn discover_provider_endpoints(
     node: &CultMeshNode,
     query: OdinEndpointQuery<'_>,
-) -> Vec<OdinEndpointMatch> {
+) -> anyhow::Result<Vec<OdinEndpointMatch>> {
     let mut matches = Vec::new();
-    for provider in node
-        .cache()
-        .get_all::<EveProviderAdvertisementRecord>()
-        .ok()
-        .into_iter()
-        .flatten()
-    {
+    for provider in node.cache().get_all::<EveProviderAdvertisementRecord>()? {
         collect_provider_endpoint_matches(&provider.value, &query, &mut matches);
     }
-    dedupe_endpoint_matches(matches)
+    Ok(dedupe_endpoint_matches(matches))
 }
 
 fn collect_provider_endpoint_matches(
@@ -96,10 +90,11 @@ fn endpoint_match_from_entry(
     }
     let transport = entry.get("transport").and_then(|value| value.as_str());
     if let Some(wanted_transport) = query.transport_contains
-        && !transport
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-            .contains(&wanted_transport.to_ascii_lowercase())
+        && !transport.is_some_and(|value| {
+            value
+                .to_ascii_lowercase()
+                .contains(&wanted_transport.to_ascii_lowercase())
+        })
     {
         return None;
     }
@@ -151,12 +146,9 @@ fn input_stream_matches_filter(stream: &Value, filter: &str) -> bool {
 }
 
 fn provider_matches_host_hint(value: &Value, host_hint: &str) -> bool {
-    let normalized = host_hint
-        .trim()
-        .trim_end_matches(".local")
-        .to_ascii_lowercase();
+    let normalized = normalized_host_fragment(host_hint);
     if normalized.is_empty() {
-        return true;
+        return false;
     }
     let explicit_identity = [
         "providerId",
@@ -181,17 +173,50 @@ fn provider_matches_host_hint(value: &Value, host_hint: &str) -> bool {
 }
 
 fn normalized_host_fragment(value: &str) -> String {
-    value.trim().trim_end_matches(".local").to_ascii_lowercase()
+    let lower = value.trim().to_ascii_lowercase();
+    let without_root = lower.strip_suffix('.').unwrap_or(&lower);
+    without_root
+        .strip_suffix(".local")
+        .unwrap_or(without_root)
+        .to_string()
 }
 
 fn endpoint_looks_like_socket(endpoint: &str) -> bool {
-    let Some((host, port)) = endpoint.rsplit_once(':') else {
+    if endpoint.is_empty() || endpoint.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let authority = match endpoint.split_once("://") {
+        Some((scheme, rest)) => {
+            if scheme.is_empty() {
+                return false;
+            }
+            rest
+        }
+        None => endpoint,
+    };
+    let Some((host, port)) = authority.rsplit_once(':') else {
         return false;
     };
-    !host.trim().is_empty()
-        && port
-            .parse::<u16>()
-            .is_ok_and(|parsed_port| parsed_port != 0)
+    if host.is_empty()
+        || port.is_empty()
+        || !port.bytes().all(|byte| byte.is_ascii_digit())
+        || !port.parse::<u16>().is_ok_and(|parsed_port| parsed_port != 0)
+    {
+        return false;
+    }
+    if host.starts_with('[') || host.ends_with(']') {
+        let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+            return false;
+        };
+        return inner.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    if host.contains('[') || host.contains(']') || host.contains(':') {
+        return false;
+    }
+    if host.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.') {
+        return host.parse::<std::net::Ipv4Addr>().is_ok();
+    }
+    true
 }
 
 fn dedupe_endpoint_matches(mut matches: Vec<OdinEndpointMatch>) -> Vec<OdinEndpointMatch> {
@@ -276,5 +301,90 @@ mod tests {
 
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].address, "198.51.100.66:17888");
+    }
+
+    #[test]
+    fn host_hint_rejects_empty_whitespace_and_bare_local() {
+        let provider = json!({
+            "providerId": "muninn.telemetry.starfire",
+            "routes": [{
+                "address": "198.51.100.66:17888",
+                "schema": "muninn.hid_controller_state.v1",
+                "transport": "cultnet.transport.rudp.v0"
+            }]
+        });
+
+        for hint in ["", "   ", ".local", ".local.", " .LOCAL. "] {
+            let mut matches = Vec::new();
+            collect_provider_endpoint_matches(
+                &provider,
+                &OdinEndpointQuery {
+                    host_hint: Some(hint),
+                    ..Default::default()
+                },
+                &mut matches,
+            );
+            assert!(matches.is_empty(), "hint {hint:?} should not match all");
+        }
+    }
+
+    #[test]
+    fn host_hint_strips_only_one_trailing_local_suffix() {
+        assert_eq!(normalized_host_fragment("starfire.local."), "starfire");
+        assert_eq!(normalized_host_fragment("starfire.local"), "starfire");
+        assert_eq!(
+            normalized_host_fragment("starfire.local.local"),
+            "starfire.local"
+        );
+    }
+
+    #[test]
+    fn transport_contains_empty_does_not_match_missing_transport() {
+        let provider = json!({
+            "providerId": "muninn.telemetry.starfire",
+            "routes": [{
+                "address": "198.51.100.66:17888",
+                "schema": "muninn.hid_controller_state.v1"
+            }]
+        });
+
+        let mut matches = Vec::new();
+        collect_provider_endpoint_matches(
+            &provider,
+            &OdinEndpointQuery {
+                transport_contains: Some(""),
+                ..Default::default()
+            },
+            &mut matches,
+        );
+        assert!(matches.is_empty());
+    }
+
+    #[test]
+    fn endpoint_looks_like_socket_rejects_malformed_sockets() {
+        assert!(endpoint_looks_like_socket("198.51.100.66:17888"));
+        assert!(endpoint_looks_like_socket("rudp://198.51.100.66:17888"));
+        assert!(endpoint_looks_like_socket("[::1]:17888"));
+        assert!(endpoint_looks_like_socket("starfire.local:17888"));
+
+        for bad in [
+            "198.51.100.66:+80",
+            "198.51.100.66:0",
+            "198.51.100.66:80\n",
+            " 198.51.100.66:80",
+            "999.999.999.999:80",
+            "1.2.3:80",
+            "[::1:80",
+            "::1]:80",
+            "::1:80",
+            "rudp://:80",
+            ":80",
+            "://host:80",
+        ] {
+            assert!(
+                !endpoint_looks_like_socket(bad),
+                "expected {bad:?} to be rejected"
+            );
+        }
     }
 }

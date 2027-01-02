@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::net::{SocketAddr, UdpSocket};
+#[cfg(unix)]
 use std::os::fd::{FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -36,7 +37,7 @@ use fs2::FileExt;
 use odin_daemon::{
     AuthenticationPolicy, CultCacheIdunnProjectionSource, CultCacheOdinTopologyStore,
     IdunnProjectionSource, IncarnationRef, OdinTopologyAuthority, PresenceAuthorityRefused,
-    ProjectionUnreadable, SystemClock,
+    ProjectionUnreadable, SystemClock, read_regular_file_snapshot, regular_file_exists,
 };
 
 const TARGET: &str = "odin";
@@ -58,6 +59,7 @@ const SYSTEMD_LISTEN_FDS_ENVIRONMENT: &str = "LISTEN_FDS";
 const SYSTEMD_LISTEN_FDNAMES_ENVIRONMENT: &str = "LISTEN_FDNAMES";
 const ACTIVATION_SIGNER_FD_NAME: &str = IDUNN_RUNTIME_ACTIVATION_CREDENTIAL_NAME;
 const PROVIDER_SIGNER_FD_NAME: &str = "gamecult-runtime-presence-identity";
+#[cfg(unix)]
 const SYSTEMD_LISTEN_FDS_START: RawFd = 3;
 
 // Long enough for Idunn to warm, fence the incumbent, and grant the lease. A
@@ -442,14 +444,17 @@ impl RuntimeState {
             // No file is an I/O condition (Idunn replaces it atomically, so it
             // is briefly or wrongly unreadable), not a projection that
             // disowns Odin.
-            Ok(None) if !path.is_file() => Err(anyhow::Error::new(std::io::Error::from(
-                std::io::ErrorKind::NotFound,
-            ))
-            .context(format!("Idunn's projection {} is absent", path.display()))),
-            Ok(None) => Err(PresenceAuthorityRefused(
-                "Idunn projects no Expected for Odin's own incarnation",
-            )
-            .into()),
+            Ok(None) => match regular_file_exists(path) {
+                Ok(false) => Err(anyhow::Error::new(std::io::Error::from(
+                    std::io::ErrorKind::NotFound,
+                ))
+                .context(format!("Idunn's projection {} is absent", path.display()))),
+                Ok(true) => Err(PresenceAuthorityRefused(
+                    "Idunn projects no Expected for Odin's own incarnation",
+                )
+                .into()),
+                Err(error) => Err(own_projection_failure(error)),
+            },
             Ok(Some(_)) => Ok(()),
         }
     }
@@ -510,12 +515,7 @@ impl RuntimeState {
         &self,
         query: &CultMeshRudpSnapshotQuery,
     ) -> Result<Vec<CultNetRawDocumentRecord>> {
-        let entries = if self.options.store.is_file() {
-            SingleFileMessagePackBackingStore::new(&self.options.store)
-                .pull_all_read_only_snapshot()?
-        } else {
-            Vec::new()
-        };
+        let entries = read_regular_file_snapshot(&self.options.store)?.unwrap_or_default();
         let projections = CultCacheIdunnProjectionSource::new(&self.options.idunn_projection);
         let mut selected = BTreeMap::new();
         for envelope in &entries {
@@ -1026,6 +1026,7 @@ fn read_single_runtime_record(
     Ok((envelope.key.clone(), envelope.payload.clone()))
 }
 
+#[cfg(unix)]
 fn take_runtime_signer_descriptors() -> Result<(File, File)> {
     let pid = required_environment(SYSTEMD_LISTEN_PID_ENVIRONMENT)?;
     let count = required_environment(SYSTEMD_LISTEN_FDS_ENVIRONMENT)?;
@@ -1055,6 +1056,11 @@ fn take_runtime_signer_descriptors() -> Result<(File, File)> {
     // SAFETY: descriptor 4 is distinct and covered by the same exact contract.
     let provider = unsafe { File::from_raw_fd(SYSTEMD_LISTEN_FDS_START + 1) };
     Ok((activation, provider))
+}
+
+#[cfg(not(unix))]
+fn take_runtime_signer_descriptors() -> Result<(File, File)> {
+    bail!("systemd LISTEN_FDS signer handoff is only supported on Unix")
 }
 
 fn read_trust_anchor<P: ServiceIdentityProfile>(path: &Path) -> Result<ServiceIdentityTrustAnchor> {
@@ -1156,10 +1162,9 @@ fn recent_warming_proof(
 }
 
 fn read_process_write_lease(path: &Path) -> Result<Option<IdunnProcessWriteLeaseRecord>> {
-    if !path.is_file() {
+    let Some(entries) = read_regular_file_snapshot(path)? else {
         return Ok(None);
-    }
-    let entries = SingleFileMessagePackBackingStore::new(path).pull_all_read_only_snapshot()?;
+    };
     let [envelope] = entries.as_slice() else {
         ensure!(entries.is_empty(), "process-write-lease store is ambiguous");
         return Ok(None);
@@ -1182,11 +1187,10 @@ fn read_process_write_lease(path: &Path) -> Result<Option<IdunnProcessWriteLease
 /// read, and one that does not decode is skipped: a bad record can lower the
 /// count it carried, and can never stop Odin starting.
 fn prior_self_publisher_sequence(path: &Path, signer_identity_id: &str) -> Result<u64> {
-    if !path.is_file() {
+    let Some(entries) = read_regular_file_snapshot(path)? else {
         return Ok(0);
-    }
-    Ok(SingleFileMessagePackBackingStore::new(path)
-        .pull_all_read_only_snapshot()?
+    };
+    Ok(entries
         .into_iter()
         .filter(|entry| {
             entry.r#type == GameCultRuntimePresenceHealthRecord::TYPE
@@ -1278,11 +1282,7 @@ fn persist_generic_document(path: &Path, document: &CultNetRawDocumentRecord) ->
     };
     let store = SingleFileMessagePackBackingStore::new(path);
     for _ in 0..CAS_ATTEMPTS {
-        let entries = if path.is_file() {
-            store.pull_all_read_only_snapshot()?
-        } else {
-            Vec::new()
-        };
+        let entries = read_regular_file_snapshot(path)?.unwrap_or_default();
         let mut matches = entries
             .iter()
             .filter(|entry| entry.r#type == document_type && entry.key == document.record_key);
@@ -1360,11 +1360,10 @@ fn decode_presence(payload: &[u8]) -> Result<GameCultRuntimePresenceHealthRecord
 /// nothing this daemon acts on, and a correlation written by the previous,
 /// target-keyed Odin is retired at activation (`retire_legacy_correlations`).
 fn incarnation_keys(path: &Path, record_type: &str) -> Result<BTreeSet<IncarnationRef>> {
-    if !path.is_file() {
+    let Some(entries) = read_regular_file_snapshot(path)? else {
         return Ok(BTreeSet::new());
-    }
-    Ok(SingleFileMessagePackBackingStore::new(path)
-        .pull_all_read_only_snapshot()?
+    };
+    Ok(entries
         .into_iter()
         .filter(|entry| entry.r#type == record_type)
         .filter_map(|entry| IncarnationRef::parse_key(&entry.key))
@@ -1587,11 +1586,7 @@ mod tests {
 
     fn write_single_record(path: &Path, envelope: CultCacheEnvelope) -> Result<()> {
         let store = SingleFileMessagePackBackingStore::new(path);
-        let current = if path.is_file() {
-            store.pull_all_read_only_snapshot()?
-        } else {
-            Vec::new()
-        };
+        let current = read_regular_file_snapshot(path)?.unwrap_or_default();
         ensure!(
             store.compare_exchange_snapshot(&current, &[envelope])?,
             "test store CAS failed"
@@ -3027,5 +3022,17 @@ mod tests {
         let restart = start + POLL_FAILURE_LIMIT;
         assert!(!settle_poll(fault(), &mut since, restart).unwrap());
         assert!(settle_poll(fault(), &mut since, restart + POLL_FAILURE_LIMIT).is_err());
+    }
+
+    #[test]
+    fn daemon_file_readers_fail_closed_on_directory_path() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join("not-a-file");
+        std::fs::create_dir(&dir)?;
+
+        assert!(read_process_write_lease(&dir).is_err());
+        assert!(prior_self_publisher_sequence(&dir, "signer-1").is_err());
+        assert!(incarnation_keys(&dir, IdunnExpectedIncarnationRecord::TYPE).is_err());
+        Ok(())
     }
 }

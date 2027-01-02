@@ -245,24 +245,49 @@ impl IdunnProjectionSource for CultCacheIdunnProjectionSource {
     }
 }
 
+/// Returns `Ok(false)` only when `symlink_metadata(path)` reports
+/// `ErrorKind::NotFound`, `Ok(true)` when `path` is a regular file, and `Err`
+/// on any other metadata failure (`EACCES`, `ELOOP`, `ENOTDIR`, `EIO`) or
+/// non-regular file type (directory, symlink, FIFO, device).
+pub fn regular_file_exists(path: &Path) -> Result<bool> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(anyhow::Error::new(error).context(format!("inspecting {}", path.display())));
+        }
+    };
+    ensure!(
+        metadata.file_type().is_file(),
+        "path {} is not a regular file",
+        path.display()
+    );
+    Ok(true)
+}
+
+/// Reads `path` as a snapshot only when `path` is a regular file. Returns
+/// `Ok(None)` exclusively on `ErrorKind::NotFound`.
+pub fn read_regular_file_snapshot(path: &Path) -> Result<Option<Vec<CultCacheEnvelope>>> {
+    if !regular_file_exists(path)? {
+        return Ok(None);
+    }
+    SingleFileMessagePackBackingStore::new(path)
+        .pull_all_read_only_snapshot()
+        .map(Some)
+}
+
 impl CultCacheIdunnProjectionSource {
     fn entries(&self) -> Result<Option<Vec<CultCacheEnvelope>>> {
-        if !self.path.is_file() {
-            return Ok(None);
-        }
-        SingleFileMessagePackBackingStore::new(&self.path)
-            .pull_all_read_only_snapshot()
-            .map(Some)
-            .map_err(|error| {
-                // The store's decode step reports its failures as text, so an
-                // I/O error in the chain here is from opening or reading the
-                // file and from nothing the file said.
-                if error.chain().any(|cause| cause.is::<std::io::Error>()) {
-                    error.context(ProjectionUnreadable)
-                } else {
-                    error
-                }
-            })
+        read_regular_file_snapshot(&self.path).map_err(|error| {
+            // The store's decode step reports its failures as text, so an
+            // I/O error in the chain here is from opening or reading the
+            // file and from nothing the file said.
+            if error.chain().any(|cause| cause.is::<std::io::Error>()) {
+                error.context(ProjectionUnreadable)
+            } else {
+                error
+            }
+        })
     }
 }
 
@@ -451,11 +476,9 @@ impl CultCacheOdinTopologyStore {
     /// self publisher sequence is continued from them.
     pub fn retire_legacy_correlations(&self) -> Result<usize> {
         for _ in 0..CAS_ATTEMPTS {
-            if !self.path.is_file() {
+            let Some(entries) = read_regular_file_snapshot(&self.path)? else {
                 return Ok(0);
-            }
-            let entries =
-                SingleFileMessagePackBackingStore::new(&self.path).pull_all_read_only_snapshot()?;
+            };
             let retained = entries
                 .iter()
                 .filter(|entry| {
@@ -482,11 +505,7 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
     fn read(&self, mut query: OdinStoreQuery) -> Result<OdinStoreSnapshot> {
         query.dependencies.sort();
         query.dependencies.dedup();
-        let entries = if self.path.is_file() {
-            SingleFileMessagePackBackingStore::new(&self.path).pull_all_read_only_snapshot()?
-        } else {
-            Vec::new()
-        };
+        let entries = read_regular_file_snapshot(&self.path)?.unwrap_or_default();
         let presence_key =
             presence_store_key(&query.incarnation, &query.provider_signer_identity_id);
         let presence = unique_envelope(
@@ -576,7 +595,9 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
         if let Some(presence) = replacement_presence {
             replacements.push(presence_envelope(&presence_key, presence));
         }
-        if let Some(parent) = self.path.parent() {
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent)?;
         }
         SingleFileMessagePackBackingStore::new(&self.path)
@@ -586,11 +607,9 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
     fn withdraw_correlation(&self, incarnation: &IncarnationRef) -> Result<()> {
         let key = incarnation.key();
         for _ in 0..CAS_ATTEMPTS {
-            if !self.path.is_file() {
+            let Some(entries) = read_regular_file_snapshot(&self.path)? else {
                 return Ok(());
-            }
-            let entries =
-                SingleFileMessagePackBackingStore::new(&self.path).pull_all_read_only_snapshot()?;
+            };
             let current =
                 unique_envelope(&entries, OdinRuntimeTopologyCorrelationRecord::TYPE, &key)?;
             let Some(current) = current else {
@@ -612,11 +631,7 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
 
     fn reserve_publisher_sequence(&self, target: &str, prior: u64) -> Result<u64> {
         for _ in 0..CAS_ATTEMPTS {
-            let entries = if self.path.is_file() {
-                SingleFileMessagePackBackingStore::new(&self.path).pull_all_read_only_snapshot()?
-            } else {
-                Vec::new()
-            };
+            let entries = read_regular_file_snapshot(&self.path)?.unwrap_or_default();
             let current = unique_envelope(&entries, TOPOLOGY_PUBLISHER_WATERMARK_TYPE, target)?;
             let stored = current
                 .map(|envelope| decode_publisher_watermark(target, &envelope.payload))
@@ -629,7 +644,9 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
                 .checked_add(1)
                 .context("Odin topology publisher sequence exhausted")?;
             let replacement = publisher_watermark_envelope(target, next, &Utc::now().to_rfc3339())?;
-            if let Some(parent) = self.path.parent() {
+            if let Some(parent) = self.path.parent()
+                && !parent.as_os_str().is_empty()
+            {
                 std::fs::create_dir_all(parent)?;
             }
             if SingleFileMessagePackBackingStore::new(&self.path).compare_exchange(
@@ -2202,11 +2219,7 @@ mod tests {
 
         fn publish_projection(&self, projection: &IdunnRuntimeProjection) -> Result<()> {
             let store = SingleFileMessagePackBackingStore::new(&self.projection_path);
-            let current = if self.projection_path.is_file() {
-                store.pull_all_read_only_snapshot()?
-            } else {
-                Vec::new()
-            };
+            let current = read_regular_file_snapshot(&self.projection_path)?.unwrap_or_default();
             let anchor_key = runtime_presence_anchor_id(&projection.expected.target);
             let incarnation_key = IncarnationRef::of(&projection.expected)?.key();
             let mut next: Vec<_> = current
@@ -2900,5 +2913,50 @@ mod tests {
         assert!(dependency_permits_ready("required", true));
         assert!(dependency_permits_ready("optional", false));
         assert!(dependency_permits_ready("external-operator-binding", false));
+    }
+
+    #[test]
+    fn projection_and_store_fail_closed_on_directory_path() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir_path = temp.path().join("not-a-file");
+        std::fs::create_dir(&dir_path)?;
+
+        let source = CultCacheIdunnProjectionSource::new(&dir_path);
+        assert!(source.projections("odin").is_err());
+
+        let store = CultCacheOdinTopologyStore::new(&dir_path);
+        let query = OdinStoreQuery {
+            incarnation: IncarnationRef::new("odin", "sha256-0000"),
+            provider_signer_identity_id: "id-1".into(),
+            dependencies: Vec::new(),
+        };
+        assert!(store.read(query).is_err());
+        assert!(store.reserve_publisher_sequence("odin", 0).is_err());
+        assert!(store.retire_legacy_correlations().is_err());
+        assert!(
+            store
+                .withdraw_correlation(&IncarnationRef::new("odin", "sha256-0000"))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_file_is_treated_as_absent_while_symlink_fails_closed() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let missing = temp.path().join("missing.cc");
+        assert!(!regular_file_exists(&missing)?);
+        assert!(read_regular_file_snapshot(&missing)?.is_none());
+
+        #[cfg(unix)]
+        {
+            let target = temp.path().join("target.cc");
+            std::fs::write(&target, b"")?;
+            let link = temp.path().join("link.cc");
+            std::os::unix::fs::symlink(&target, &link)?;
+            assert!(regular_file_exists(&link).is_err());
+            assert!(CultCacheIdunnProjectionSource::new(&link).projections("odin").is_err());
+        }
+        Ok(())
     }
 }
