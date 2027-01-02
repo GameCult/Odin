@@ -48,11 +48,12 @@ fn collect_endpoint_matches_from_provider_value(
     query: &OdinEndpointQuery<'_>,
     matches: &mut Vec<OdinEndpointMatch>,
 ) {
-    if let Some(streams) = value
+    let streams = value
         .get("inputStreams")
         .or_else(|| value.get("input_streams"))
-        .and_then(|streams| streams.as_array())
-    {
+        .and_then(|streams| streams.as_array());
+    let has_input_streams = streams.is_some_and(|items| !items.is_empty());
+    if let Some(streams) = streams {
         for stream in streams {
             if let Some(endpoint_match) = endpoint_match_from_entry(stream, query, true) {
                 matches.push(endpoint_match);
@@ -65,7 +66,10 @@ fn collect_endpoint_matches_from_provider_value(
             .and_then(|entries| entries.as_array())
         {
             for entry in entries {
-                if let Some(endpoint_match) = endpoint_match_from_entry(entry, query, false) {
+                let require_device_match = has_input_streams || entry_has_device_metadata(entry);
+                if let Some(endpoint_match) =
+                    endpoint_match_from_entry(entry, query, require_device_match)
+                {
                     matches.push(endpoint_match);
                 }
             }
@@ -76,7 +80,7 @@ fn collect_endpoint_matches_from_provider_value(
 fn endpoint_match_from_entry(
     entry: &Value,
     query: &OdinEndpointQuery<'_>,
-    allow_device_filter: bool,
+    require_device_match: bool,
 ) -> Option<OdinEndpointMatch> {
     let schema = entry
         .get("schema")
@@ -98,11 +102,14 @@ fn endpoint_match_from_entry(
     {
         return None;
     }
-    if let Some(filter) = query.device_filter
-        && allow_device_filter
-        && !input_stream_matches_filter(entry, filter)
-    {
-        return None;
+    if let Some(filter) = query.device_filter {
+        let trimmed = filter.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if require_device_match && !entry_matches_device_filter(entry, trimmed) {
+            return None;
+        }
     }
     let address = entry.get("address").and_then(|value| value.as_str())?;
     if !endpoint_looks_like_socket(address) {
@@ -120,12 +127,37 @@ fn endpoint_match_from_entry(
     })
 }
 
-fn input_stream_matches_filter(stream: &Value, filter: &str) -> bool {
+fn entry_has_device_metadata(entry: &Value) -> bool {
+    entry.get("streamId").is_some()
+        || entry.get("stream_id").is_some()
+        || entry.get("devices").is_some()
+        || entry.get("deviceId").is_some()
+        || entry.get("device_id").is_some()
+        || entry.get("deviceKind").is_some()
+        || entry.get("device_kind").is_some()
+}
+
+fn entry_matches_device_filter(stream: &Value, filter: &str) -> bool {
+    if filter.is_empty() {
+        return false;
+    }
     stream
         .get("streamId")
         .or_else(|| stream.get("stream_id"))
         .and_then(|value| value.as_str())
-        .is_some_and(|stream_id| stream_id.contains(filter))
+        .is_some_and(|stream_id| {
+            stream_id == filter || stream_id.split(':').any(|segment| segment == filter)
+        })
+        || stream
+            .get("deviceId")
+            .or_else(|| stream.get("device_id"))
+            .and_then(|value| value.as_str())
+            == Some(filter)
+        || stream
+            .get("deviceKind")
+            .or_else(|| stream.get("device_kind"))
+            .and_then(|value| value.as_str())
+            == Some(filter)
         || stream
             .get("devices")
             .and_then(|value| value.as_array())
@@ -150,7 +182,7 @@ fn provider_matches_host_hint(value: &Value, host_hint: &str) -> bool {
     if normalized.is_empty() {
         return false;
     }
-    let explicit_identity = [
+    let mut explicit_identity = [
         "providerId",
         "provider_id",
         "id",
@@ -167,9 +199,26 @@ fn provider_matches_host_hint(value: &Value, host_hint: &str) -> bool {
     ]
     .into_iter()
     .filter_map(|field| value.get(field).and_then(|value| value.as_str()));
-    explicit_identity
-        .map(normalized_host_fragment)
-        .any(|identity| identity == normalized || identity.contains(&normalized))
+    explicit_identity.any(|identity| identity_matches_host_hint(identity, &normalized))
+}
+
+fn identity_matches_host_hint(identity: &str, normalized_hint: &str) -> bool {
+    let stripped = identity
+        .split_once("://")
+        .map_or(identity, |(_, rest)| rest);
+    let authority = stripped.split(['/', '?', '#']).next().unwrap_or(stripped);
+    let host = authority
+        .rsplit_once(':')
+        .filter(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(authority, |(host, _)| host);
+    let normalized = normalized_host_fragment(host);
+    if normalized.is_empty() {
+        return false;
+    }
+    normalized == normalized_hint
+        || normalized.starts_with(&format!("{normalized_hint}."))
+        || normalized.ends_with(&format!(".{normalized_hint}"))
+        || normalized.contains(&format!(".{normalized_hint}."))
 }
 
 fn normalized_host_fragment(value: &str) -> String {
@@ -182,12 +231,16 @@ fn normalized_host_fragment(value: &str) -> String {
 }
 
 fn endpoint_looks_like_socket(endpoint: &str) -> bool {
-    if endpoint.is_empty() || endpoint.chars().any(char::is_whitespace) {
+    if endpoint.is_empty()
+        || endpoint
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
         return false;
     }
     let authority = match endpoint.split_once("://") {
         Some((scheme, rest)) => {
-            if !is_valid_scheme(scheme) {
+            if !is_allowed_network_scheme(scheme) {
                 return false;
             }
             let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
@@ -195,12 +248,16 @@ fn endpoint_looks_like_socket(endpoint: &str) -> bool {
         }
         None => endpoint,
     };
+    if authority.contains('@') {
+        return false;
+    }
     let Some((host, port)) = authority.rsplit_once(':') else {
         return false;
     };
     if host.is_empty()
-        || host.contains(['/', '?', '#'])
+        || host.contains(['/', '?', '#', '@'])
         || port.is_empty()
+        || port.starts_with('0')
         || !port.bytes().all(|byte| byte.is_ascii_digit())
         || !port.parse::<u16>().is_ok_and(|parsed_port| parsed_port != 0)
     {
@@ -215,19 +272,47 @@ fn endpoint_looks_like_socket(endpoint: &str) -> bool {
     if host.contains('[') || host.contains(']') || host.contains(':') {
         return false;
     }
-    if host.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.') {
+    if host.split('.').all(is_numeric_ipv4_label) {
         return host.parse::<std::net::Ipv4Addr>().is_ok();
     }
-    true
+    is_valid_dns_hostname(host)
 }
 
-fn is_valid_scheme(scheme: &str) -> bool {
-    let mut bytes = scheme.bytes();
-    let Some(first) = bytes.next() else {
+fn is_allowed_network_scheme(scheme: &str) -> bool {
+    matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "rudp" | "tcp" | "udp" | "http" | "https" | "ws" | "wss" | "cultmesh" | "quic"
+    )
+}
+
+fn is_numeric_ipv4_label(label: &str) -> bool {
+    if label.is_empty() {
         return false;
-    };
-    first.is_ascii_alphabetic()
-        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    }
+    if let Some(hex) = label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+    {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    label.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_valid_dns_hostname(host: &str) -> bool {
+    let trimmed = host.strip_suffix('.').unwrap_or(host);
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return false;
+    }
+    trimmed.split('.').all(|label| {
+        let bytes = label.as_bytes();
+        !bytes.is_empty()
+            && bytes.len() <= 63
+            && bytes[0].is_ascii_alphanumeric()
+            && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    })
 }
 
 fn dedupe_endpoint_matches(mut matches: Vec<OdinEndpointMatch>) -> Vec<OdinEndpointMatch> {
@@ -381,15 +466,29 @@ mod tests {
         assert!(endpoint_looks_like_socket("https://[::1]:8443/path"));
         assert!(endpoint_looks_like_socket("https://host:8443?q=1"));
         assert!(endpoint_looks_like_socket("https://host:8443#frag"));
-        assert!(endpoint_looks_like_socket("coap+tcp://host:5683"));
+        for scheme in [
+            "rudp", "tcp", "udp", "http", "https", "ws", "wss", "cultmesh", "quic",
+        ] {
+            assert!(
+                endpoint_looks_like_socket(&format!("{scheme}://host:5683")),
+                "scheme {scheme} should be accepted"
+            );
+        }
 
         for bad in [
             "198.51.100.66:+80",
             "198.51.100.66:0",
+            "198.51.100.66:080",
             "198.51.100.66:80\n",
+            "198.51.100.66:80\0",
+            "host\0evil:80",
             " 198.51.100.66:80",
             "999.999.999.999:80",
             "1.2.3:80",
+            "0177.0.0.1:80",
+            "0x7f.0.0.1:80",
+            "0x7f000001:80",
+            "2130706433:80",
             "[::1:80",
             "::1]:80",
             "::1:80",
@@ -398,6 +497,18 @@ mod tests {
             "://host:80",
             "a/b://host:80",
             "1http://host:80",
+            "file://host:80",
+            "gopher://host:80",
+            "javascript://host:80",
+            "coap+tcp://host:5683",
+            "http://user@host:80",
+            "rudp://user:pass@host:80",
+            "$(cmd):80",
+            "rudp://$(id):80",
+            "`id`:80",
+            "host;rm:80",
+            "-bad.host:80",
+            "bad..host:80",
             "http://foo/bar:80",
             "foo/bar:80",
             "foo?bar:80",
@@ -408,5 +519,107 @@ mod tests {
                 "expected {bad:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn host_hint_rejects_substring_collisions_like_evil_starfire() {
+        let evil_provider = json!({
+            "providerId": "muninn.telemetry.evil-starfire",
+            "verseId": "evil-starfire.local",
+            "routes": [{
+                "address": "198.51.100.66:17888",
+                "schema": "muninn.hid_controller_state.v1",
+                "transport": "cultnet.transport.rudp.v0"
+            }]
+        });
+        let mut matches = Vec::new();
+        collect_provider_endpoint_matches(
+            &evil_provider,
+            &OdinEndpointQuery {
+                host_hint: Some("starfire"),
+                ..Default::default()
+            },
+            &mut matches,
+        );
+        assert!(matches.is_empty());
+    }
+
+    #[test]
+    fn device_filter_rejects_empty_substring_and_mismatched_routes() {
+        let provider = json!({
+            "providerId": "muninn.telemetry.starfire",
+            "inputStreams": [{
+                "address": "198.51.100.66:17888",
+                "schema": "muninn.hid_controller_state.v1",
+                "transport": "cultnet.transport.rudp.v0",
+                "streamId": "starfire:xbox-10:hid",
+                "devices": [{ "deviceId": "xbox-10", "deviceKind": "xinput" }]
+            }],
+            "routes": [{
+                "address": "198.51.100.66:17889",
+                "schema": "muninn.hid_controller_state.v1",
+                "transport": "cultnet.transport.rudp.v0"
+            }]
+        });
+
+        // Empty/whitespace device_filter must match nothing.
+        for empty in ["", "   "] {
+            let mut matches = Vec::new();
+            collect_provider_endpoint_matches(
+                &provider,
+                &OdinEndpointQuery {
+                    device_filter: Some(empty),
+                    ..Default::default()
+                },
+                &mut matches,
+            );
+            assert!(matches.is_empty(), "empty filter {empty:?} matched");
+        }
+
+        // Substring prefix "xbox-1" must NOT match "xbox-10" or leak untagged route.
+        let mut matches = Vec::new();
+        collect_provider_endpoint_matches(
+            &provider,
+            &OdinEndpointQuery {
+                device_filter: Some("xbox-1"),
+                ..Default::default()
+            },
+            &mut matches,
+        );
+        assert!(matches.is_empty(), "substring filter leaked: {matches:?}");
+
+        // Exact token "xbox-10" matches only the stream, not the untagged route.
+        let mut matches = Vec::new();
+        collect_provider_endpoint_matches(
+            &provider,
+            &OdinEndpointQuery {
+                device_filter: Some("xbox-10"),
+                ..Default::default()
+            },
+            &mut matches,
+        );
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].address, "198.51.100.66:17888");
+
+        // A tagged route must honor device_filter even when no inputStreams exist.
+        let tagged_routes_only = json!({
+            "providerId": "muninn.telemetry.starfire",
+            "routes": [{
+                "address": "198.51.100.66:17890",
+                "schema": "muninn.hid_controller_state.v1",
+                "transport": "cultnet.transport.rudp.v0",
+                "streamId": "starfire:xbox-10:hid"
+            }]
+        });
+        let mut matches = Vec::new();
+        collect_provider_endpoint_matches(
+            &tagged_routes_only,
+            &OdinEndpointQuery {
+                device_filter: Some("other-device"),
+                ..Default::default()
+            },
+            &mut matches,
+        );
+        assert!(matches.is_empty());
     }
 }
