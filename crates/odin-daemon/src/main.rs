@@ -1417,7 +1417,7 @@ struct PresenceRank {
 fn prior_self_publisher_sequence(
     path: &Path,
     signer_identity_id: &str,
-    signer_public_key: &[u8; 32],
+    signer_public_key: &[u8],
 ) -> Result<u64> {
     let Some(entries) = read_regular_file_snapshot(path)? else {
         return Ok(0);
@@ -2296,7 +2296,15 @@ mod tests {
 
         /// Odin's own publisher sequence as it is durably stored.
         fn stored_sequence(&self) -> Result<u64> {
-            prior_self_publisher_sequence(&self.store, &self.provider_identity_id)
+            let pk = self
+                .state
+                .borrow()
+                .authority_material
+                .provider_signer
+                .entry()
+                .public_key
+                .clone();
+            prior_self_publisher_sequence(&self.store, &self.provider_identity_id, &pk)
         }
 
         /// Run a peer on its own thread while Odin polls its socket, and nothing
@@ -2914,7 +2922,7 @@ mod tests {
         );
         assert_eq!(documents_of(&catalog, "ghostlight.doc.v1"), 1);
         assert_eq!(
-            prior_self_publisher_sequence(&odin.store, &odin.provider_identity_id)?,
+            odin.stored_sequence()?,
             before,
             "the undecodable presences do not change the sequence Odin continues from"
         );
@@ -3752,7 +3760,7 @@ mod tests {
         std::fs::create_dir(&dir)?;
 
         assert!(read_process_write_lease(&dir).is_err());
-        assert!(prior_self_publisher_sequence(&dir, "signer-1").is_err());
+        assert!(prior_self_publisher_sequence(&dir, "signer-1", &[0u8; 32]).is_err());
         assert!(incarnation_keys(&dir, IdunnExpectedIncarnationRecord::TYPE).is_err());
         Ok(())
     }
