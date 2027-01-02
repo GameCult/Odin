@@ -716,26 +716,11 @@ impl CultCacheOdinTopologyStore {
                 return Ok(0);
             }
             // Atomically preserve retired legacy publisher sequences in each
-            // target's watermark record so subsequent reservations never reset to 1.
+            // target's watermark record (failing closed on corrupt/duplicate watermarks).
             let stored_at = Utc::now().to_rfc3339();
             for (target, legacy_seq) in legacy_max {
-                if legacy_seq == 0 {
-                    continue;
-                }
-                let existing_idx = retained.iter().position(|entry| {
-                    entry.r#type == TOPOLOGY_PUBLISHER_WATERMARK_TYPE && entry.key == target
-                });
-                let existing_seq = existing_idx
-                    .and_then(|idx| decode_publisher_watermark(&target, &retained[idx].payload).ok())
-                    .unwrap_or(0);
-                if legacy_seq > existing_seq {
-                    let wm = publisher_watermark_envelope(&target, legacy_seq, &stored_at)?;
-                    match existing_idx {
-                        Some(idx) => retained[idx] = wm,
-                        None => retained.push(wm),
-                    }
-                }
-                self.record_floor(&target, legacy_seq.max(existing_seq));
+                let kept = upsert_watermark_strict(&mut retained, &target, legacy_seq, &stored_at)?;
+                self.record_floor(&target, kept);
             }
             if SingleFileMessagePackBackingStore::new(&self.path)
                 .compare_exchange_snapshot(&entries, &retained)?
@@ -869,14 +854,24 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
             let Some(current) = current else {
                 return Ok(());
             };
-            let replacement = entries
+            let withdrawn = decode_correlation(&current.payload)?;
+            let mut replacement = entries
                 .iter()
                 .filter(|entry| *entry != current)
                 .cloned()
                 .collect::<Vec<_>>();
+            // Atomically persist the withdrawn correlation's publisher_sequence in the
+            // target's watermark record so restarting after withdrawal never resets to 1.
+            let kept = upsert_watermark_strict(
+                &mut replacement,
+                &withdrawn.target,
+                withdrawn.publisher_sequence,
+                &Utc::now().to_rfc3339(),
+            )?;
             if SingleFileMessagePackBackingStore::new(&self.path)
                 .compare_exchange_snapshot(&entries, &replacement)?
             {
+                self.record_floor(&withdrawn.target, kept);
                 return Ok(());
             }
         }
@@ -943,6 +938,35 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
         }
         bail!("Odin topology store changed repeatedly while reserving a publisher sequence")
     }
+}
+
+fn upsert_watermark_strict(
+    entries: &mut Vec<CultCacheEnvelope>,
+    target: &str,
+    min_seq: u64,
+    stored_at: &str,
+) -> Result<u64> {
+    if min_seq == 0 {
+        return Ok(0);
+    }
+    let existing = unique_envelope(entries, TOPOLOGY_PUBLISHER_WATERMARK_TYPE, target)?;
+    let existing_seq = match existing {
+        Some(envelope) => decode_publisher_watermark(target, &envelope.payload)?,
+        None => 0,
+    };
+    let next_seq = min_seq.max(existing_seq);
+    if min_seq > existing_seq {
+        let wm = publisher_watermark_envelope(target, next_seq, stored_at)?;
+        if let Some(pos) = entries
+            .iter()
+            .position(|e| e.r#type == TOPOLOGY_PUBLISHER_WATERMARK_TYPE && e.key == target)
+        {
+            entries[pos] = wm;
+        } else {
+            entries.push(wm);
+        }
+    }
+    Ok(next_seq)
 }
 
 fn publisher_watermark_envelope(
@@ -1391,8 +1415,35 @@ where
             // refused (fail-closed).
             let same_publisher = match observed.presence.as_ref() {
                 Some(stored) => {
-                    let claims_current_activation =
-                        decode_presence(&stored.canonical_bytes).is_ok_and(|record| {
+                    let correlation_proves_current_activation =
+                        observed.correlation.as_ref().is_some_and(|value| {
+                            OdinRuntimeTopologyCorrelationRecord::decode_canonical_signed_payload(
+                                &value.canonical_bytes,
+                            )
+                            .ok()
+                            .is_some_and(|(signed, unsigned)| {
+                                verify_service_identity_signature_with_public_key::<
+                                    OdinTopologyIdentity,
+                                    OdinRuntimeTopologyCorrelationPurpose,
+                                >(
+                                    self.signer.public_key(),
+                                    &unsigned,
+                                    &ServiceIdentitySignature {
+                                        identity_id: signed.signer_identity_id,
+                                        signature: signed.signature,
+                                    },
+                                )
+                                .is_ok()
+                                    && signed.expected_projection_sha256
+                                        == authority.expected_sha256()
+                                    && signed.current_activation_sha256.as_deref()
+                                        == Some(authority.activation_sha256())
+                                    && (signed.present
+                                        || signed.observed_presence_publisher_sequence.is_some())
+                            })
+                        });
+                    let claims_current_activation = correlation_proves_current_activation
+                        || decode_presence(&stored.canonical_bytes).is_ok_and(|record| {
                             record.activation_witness_sha256 == authority.activation_sha256()
                                 || record.activation_signer_identity_id
                                     == authority.activation().activation_signer_identity_id
