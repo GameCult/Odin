@@ -5019,13 +5019,14 @@ mod tests {
             r.state = "active".into();
             r.write_lease_sha256 = Some(lease_sha.clone());
         })?;
+        let active_rec = decode_presence(&active_bytes)?;
         let env = CultCacheEnvelope {
             key: presence_store_key(
                 &IncarnationRef::new(
                     "ghostlight",
                     svc.projection.expected.canonical_sha256()?,
                 ),
-                svc.provider_signer.identity_id(),
+                &active_rec.signer_identity_id,
             ),
             r#type: GameCultRuntimePresenceHealthRecord::TYPE.into(),
             payload: active_bytes,
@@ -5112,7 +5113,10 @@ mod tests {
             .engine(NOW + 20_000)
             .admit_presence("ghostlight", &p1, NOW + 20_000)?;
         // Step clock backward by 15s to NOW + 5_000; refresh must rewrite observed_at to NOW + 5_000.
-        let refreshed_bytes = world_clk.engine(NOW + 5_000).refresh(&prov_inc)?;
+        let refreshed_bytes = world_clk
+            .engine(NOW + 5_000)
+            .refresh(&prov_inc)?
+            .expect("correlation must be present");
         let refreshed = decode_correlation(&refreshed_bytes)?;
         assert_eq!(
             refreshed.observed_at_unix_millis,
