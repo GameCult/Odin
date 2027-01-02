@@ -294,9 +294,11 @@ pub fn read_regular_file_snapshot(path: &Path) -> Result<Option<Vec<CultCacheEnv
     if !regular_file_exists(path)? {
         return Ok(None);
     }
-    SingleFileMessagePackBackingStore::new(path)
-        .pull_all_read_only_snapshot()
-        .map(Some)
+    let entries = SingleFileMessagePackBackingStore::new(path).pull_all_read_only_snapshot()?;
+    if entries.is_empty() && !regular_file_exists(path)? {
+        return Ok(None);
+    }
+    Ok(Some(entries))
 }
 
 impl CultCacheIdunnProjectionSource {

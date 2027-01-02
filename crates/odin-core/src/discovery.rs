@@ -272,7 +272,14 @@ fn endpoint_looks_like_socket(endpoint: &str) -> bool {
     if host.contains('[') || host.contains(']') || host.contains(':') {
         return false;
     }
-    if host.split('.').all(is_numeric_ipv4_label) {
+    let trimmed = host.strip_suffix('.').unwrap_or(host);
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.split('.').all(is_numeric_ipv4_label) {
+        if host.ends_with('.') {
+            return false;
+        }
         return host.parse::<std::net::Ipv4Addr>().is_ok();
     }
     is_valid_dns_hostname(host)
@@ -303,7 +310,11 @@ fn is_valid_dns_hostname(host: &str) -> bool {
     if trimmed.is_empty() || trimmed.len() > 253 {
         return false;
     }
-    trimmed.split('.').all(|label| {
+    let labels: Vec<&str> = trimmed.split('.').collect();
+    if labels.last().is_some_and(|tld| is_numeric_ipv4_label(tld)) {
+        return false;
+    }
+    labels.iter().all(|label| {
         let bytes = label.as_bytes();
         !bytes.is_empty()
             && bytes.len() <= 63
@@ -621,5 +632,27 @@ mod tests {
             &mut matches,
         );
         assert!(matches.is_empty());
+    }
+
+    #[test]
+    fn endpoint_looks_like_socket_rejects_trailing_dot_numeric_and_hex_ipv4_bypasses() {
+        for bad in [
+            "0177.0.0.1.:80",
+            "0x7f.0.0.1.:80",
+            "0x7f000001.:80",
+            "2130706433.:80",
+            "999.999.999.999.:80",
+            "1.2.3.:80",
+            "127.0.0.1.:80",
+            "rudp://0177.0.0.1.:80",
+            "rudp://foo.123:80",
+            "rudp://foo.0x7f:80",
+        ] {
+            assert!(
+                !endpoint_looks_like_socket(bad),
+                "expected trailing-dot / numeric-TLD bypass {bad:?} to be rejected"
+            );
+        }
+        assert!(endpoint_looks_like_socket("rudp://starfire.gamecult.org.:17888"));
     }
 }

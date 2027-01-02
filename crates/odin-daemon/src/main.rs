@@ -704,6 +704,16 @@ impl LogGate {
         }
     }
 
+    fn emit_per_subject(&mut self, subject: &str, message: &str, now: Instant) {
+        if let Some(repeats) = self.admit_per_subject(subject, message, now) {
+            if repeats == 0 {
+                eprintln!("Odin {subject}: {message}");
+            } else {
+                eprintln!("Odin {subject}: {message} ({repeats} repeats suppressed)");
+            }
+        }
+    }
+
     /// `Some(repeats suppressed since the last line)` when the line is to be
     /// written, `None` when it repeats one written less than the interval ago.
     fn admit(&mut self, subject: &str, message: &str, now: Instant) -> Option<u64> {
@@ -715,6 +725,24 @@ impl LogGate {
             self.suppressed_total += 1;
             return None;
         }
+        self.record(subject, message, now)
+    }
+
+    /// Rate-limits strictly per `subject` regardless of changing `message`
+    /// text (prevents attacker-controlled rejection reasons from bypassing
+    /// suppression).
+    fn admit_per_subject(&mut self, subject: &str, message: &str, now: Instant) -> Option<u64> {
+        if let Some(line) = self.seen.get_mut(subject)
+            && now.saturating_duration_since(line.at) < REPEATED_LOG_INTERVAL
+        {
+            line.suppressed += 1;
+            self.suppressed_total += 1;
+            return None;
+        }
+        self.record(subject, message, now)
+    }
+
+    fn record(&mut self, subject: &str, message: &str, now: Instant) -> Option<u64> {
         let repeats = self.seen.remove(subject).map_or(0, |line| line.suppressed);
         if self.seen.len() >= MAX_LOG_SUBJECTS {
             self.seen
@@ -943,7 +971,7 @@ fn progress_of(outcome: CultMeshRudpPollOutcome, log_gate: &mut LogGate, now: In
                 rejection.operation,
                 rejection.session.remote_addr.ip()
             );
-            log_gate.emit(&subject, &rejection.reason.to_string(), now);
+            log_gate.emit_per_subject(&subject, &rejection.reason.to_string(), now);
             true
         }
     }
@@ -3401,5 +3429,35 @@ mod tests {
         assert!(prior_self_publisher_sequence(&dir, "signer-1").is_err());
         assert!(incarnation_keys(&dir, IdunnExpectedIncarnationRecord::TYPE).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn log_gate_per_subject_throttles_cycling_attacker_rejection_reasons() {
+        let mut gate = LogGate::default();
+        let t0 = Instant::now();
+        let subject = "rejected CultMesh RUDP DocumentPutRaw from 10.77.0.99";
+        assert_eq!(
+            gate.admit_per_subject(subject, "Odin accepts no a1.x document from a provider", t0),
+            Some(0)
+        );
+        for i in 2..=10 {
+            assert_eq!(
+                gate.admit_per_subject(
+                    subject,
+                    &format!("Odin accepts no a{i}.x document from a provider"),
+                    t0 + Duration::from_secs(1),
+                ),
+                None,
+                "cycling reason {i} must stay suppressed within interval"
+            );
+        }
+        assert_eq!(
+            gate.admit_per_subject(
+                subject,
+                "Odin accepts no a11.x document from a provider",
+                t0 + REPEATED_LOG_INTERVAL + Duration::from_secs(1),
+            ),
+            Some(9)
+        );
     }
 }
