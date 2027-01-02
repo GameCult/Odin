@@ -656,7 +656,7 @@ pub trait OdinTopologyStore {
     /// Bind Odin's topology Ed25519 verifying key so persisted correlations are
     /// cryptographically authenticated before their `publisher_sequence` can
     /// advance watermarks or in-process sequence floors.
-    fn bind_topology_verifier(&self, _identity_id: &str, _public_key: [u8; 32]) {}
+    fn bind_topology_verifier(&self, _identity_id: &str, _public_key: &[u8]) {}
 }
 
 /// Odin's durable replay and correlation store. It persists existing CultNet
@@ -664,7 +664,7 @@ pub trait OdinTopologyStore {
 pub struct CultCacheOdinTopologyStore {
     path: PathBuf,
     watermark_floor: std::sync::Mutex<BTreeMap<String, u64>>,
-    topology_verifier: std::sync::Mutex<Option<(String, [u8; 32])>>,
+    topology_verifier: std::sync::Mutex<Option<(String, Vec<u8>)>>,
 }
 
 impl CultCacheOdinTopologyStore {
@@ -680,7 +680,7 @@ impl CultCacheOdinTopologyStore {
         store
     }
 
-    pub fn with_verifier(self, identity_id: impl Into<String>, public_key: [u8; 32]) -> Self {
+    pub fn with_verifier(self, identity_id: impl Into<String>, public_key: &[u8]) -> Self {
         self.bind_topology_verifier(&identity_id.into(), public_key);
         self
     }
@@ -853,11 +853,11 @@ impl CultCacheOdinTopologyStore {
 }
 
 impl OdinTopologyStore for CultCacheOdinTopologyStore {
-    fn bind_topology_verifier(&self, identity_id: &str, public_key: [u8; 32]) {
+    fn bind_topology_verifier(&self, identity_id: &str, public_key: &[u8]) {
         *self
             .topology_verifier
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((identity_id.to_string(), public_key));
+            .unwrap_or_else(|e| e.into_inner()) = Some((identity_id.to_string(), public_key.to_vec()));
         self.watermark_floor
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1405,7 +1405,7 @@ where
         idunn_anchor: ServiceIdentityTrustAnchor,
         policy: AuthenticationPolicy,
     ) -> Self {
-        store.bind_topology_verifier(signer.identity_id(), *signer.public_key());
+        store.bind_topology_verifier(signer.identity_id(), signer.public_key());
         Self {
             projections,
             store,
