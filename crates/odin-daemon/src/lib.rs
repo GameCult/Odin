@@ -1667,10 +1667,11 @@ where
         if correlation_proves_current_activation {
             self.record_admitted_activation(&presence_key, authority.activation_sha256());
         }
-        let admitted_activation_proves_current = observed
+        let disk_admitted_activation_proves_current = observed
             .admitted_activation
             .as_ref()
-            .is_some_and(|admitted| admitted.activation_sha256 == authority.activation_sha256())
+            .is_some_and(|admitted| admitted.activation_sha256 == authority.activation_sha256());
+        let admitted_activation_proves_current = disk_admitted_activation_proves_current
             || self
                 .in_process_admitted_activation(&presence_key)
                 .as_deref()
@@ -1740,7 +1741,9 @@ where
                     }
                 }
                 None => {
-                    if admitted_activation_proves_current || correlation_proves_current_activation {
+                    if disk_admitted_activation_proves_current
+                        || correlation_proves_current_activation
+                    {
                         return Err(PresenceAuthorityRefused(
                             "stored presence of the current activation is missing",
                         )
