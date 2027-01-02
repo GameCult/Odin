@@ -1748,14 +1748,16 @@ where
                     }
                 }
                 None => {
-                    // Allow clean recovery when the topology store was completely wiped
-                    // (presence, admitted_activation, and correlation are all absent),
-                    // while refusing partial-deletion or old-activation replay attacks.
-                    let cleanly_wiped = observed.admitted_activation.is_none()
-                        && observed.correlation.is_none();
-                    if !cleanly_wiped
-                        && (admitted_activation_proves_current
-                            || correlation_proves_current_activation)
+                    // Allow clean recovery when the store holds no presence, no
+                    // admitted_activation, and no Odin-signed correlation proving
+                    // current presence (including after a wiped topology.cc followed
+                    // by refresh() writing a present=false correlation). Refuse if
+                    // an admitted_activation record is present alongside current
+                    // activation provenance (catches E1 and E4b-4 old-activation
+                    // replay) or if an Odin-signed correlation proves current presence.
+                    if (observed.admitted_activation.is_some()
+                        && admitted_activation_proves_current)
+                        || correlation_proves_current_activation
                     {
                         return Err(PresenceAuthorityRefused(
                             "stored presence of the current activation is missing",
