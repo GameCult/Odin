@@ -3253,6 +3253,11 @@ mod tests {
         let mut odin = activated_odin()?;
         odin.pass()?;
         let before = odin.stored_sequence()?;
+        let correlations_before = odin.stored_keys(OdinRuntimeTopologyCorrelationRecord::TYPE)?;
+        assert!(
+            !correlations_before.is_empty(),
+            "activated Odin must hold its correlation before projection disappearance"
+        );
         let projection = odin.state.borrow().options.idunn_projection.clone();
         let bytes = std::fs::read(&projection)?;
 
@@ -3262,6 +3267,11 @@ mod tests {
             odin.pass()?;
         }
         assert_eq!(odin.stored_sequence()?, before, "nothing is published blind");
+        assert_eq!(
+            odin.stored_keys(OdinRuntimeTopologyCorrelationRecord::TYPE)?,
+            correlations_before,
+            "transiently absent projection file must never wipe stored correlations"
+        );
 
         std::fs::write(&projection, bytes)?;
         odin.timers = ServingTimers::default();

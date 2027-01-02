@@ -176,6 +176,16 @@ pub trait IdunnProjectionSource {
         }
         Ok(None)
     }
+
+    /// Distinguishes an absent projection file (transient I/O) from a present
+    /// projection file that no longer projects `incarnation` (authoritative
+    /// withdrawal).
+    fn lookup_projection_state(&self, incarnation: &IncarnationRef) -> Result<ProjectionLookup> {
+        Ok(match self.projection(incarnation)? {
+            Some(projection) => ProjectionLookup::Present(Box::new(projection)),
+            None => ProjectionLookup::IncarnationAbsent,
+        })
+    }
 }
 
 /// Read-only adapter for the atomic projection file published by Idunn.
@@ -265,6 +275,10 @@ impl IdunnProjectionSource for CultCacheIdunnProjectionSource {
             ProjectionLookup::FileAbsent | ProjectionLookup::IncarnationAbsent => Ok(None),
             ProjectionLookup::Present(projection) => Ok(Some(*projection)),
         }
+    }
+
+    fn lookup_projection_state(&self, incarnation: &IncarnationRef) -> Result<ProjectionLookup> {
+        self.lookup_projection(incarnation)
     }
 }
 
@@ -768,11 +782,18 @@ where
     /// Expected, never Present. An incarnation Idunn no longer projects has its
     /// correlation withdrawn; its presence history stays.
     pub fn refresh(&self, incarnation: &IncarnationRef) -> Result<Option<Vec<u8>>> {
-        let Some(projection) = self.projections.projection(incarnation)? else {
-            self.store.withdraw_correlation(incarnation)?;
-            return Ok(None);
-        };
-        self.reconcile(projection, None).map(Some)
+        match self.projections.lookup_projection_state(incarnation)? {
+            ProjectionLookup::Present(projection) => self.reconcile(*projection, None).map(Some),
+            ProjectionLookup::IncarnationAbsent => {
+                self.store.withdraw_correlation(incarnation)?;
+                Ok(None)
+            }
+            ProjectionLookup::FileAbsent => Err(anyhow::Error::new(std::io::Error::from(
+                std::io::ErrorKind::NotFound,
+            ))
+            .context("Idunn projection file is absent; preserving existing correlations")
+            .context(ProjectionUnreadable)),
+        }
     }
 
     /// Authenticate and monotonically admit one exact provider-owned presence.
