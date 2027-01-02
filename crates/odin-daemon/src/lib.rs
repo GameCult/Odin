@@ -163,7 +163,7 @@ impl IncarnationRef {
     /// Inverse of [`IncarnationRef::key`]; `None` for a key of another shape.
     pub fn parse_key(key: &str) -> Option<Self> {
         let (target, expected_sha256) = key.split_once('@')?;
-        if target.is_empty() || !expected_sha256.starts_with("sha256-") {
+        if target.is_empty() || !is_sha256_digest(expected_sha256) {
             return None;
         }
         Some(Self::new(target, expected_sha256))
@@ -252,6 +252,7 @@ impl IdunnProjectionSource for CultCacheIdunnProjectionSource {
         // projection used; an Idunn still writing that shape projects nothing
         // this reader will act on, rather than something it will misread.
         let mut projections = Vec::new();
+        let mut seen_incarnations = BTreeSet::new();
         for envelope in &entries {
             if envelope.r#type != IdunnExpectedIncarnationRecord::TYPE {
                 continue;
@@ -261,6 +262,13 @@ impl IdunnProjectionSource for CultCacheIdunnProjectionSource {
             };
             if incarnation.target != target {
                 continue;
+            }
+            if !seen_incarnations.insert(incarnation.key()) {
+                bail!(
+                    "CultCache identity ({}, {}) is ambiguous: duplicate envelopes",
+                    envelope.r#type,
+                    envelope.key
+                );
             }
             projections.push(assemble_projection(
                 &entries,
@@ -644,6 +652,11 @@ pub trait OdinTopologyStore {
     /// so a crash in between leaves it ahead. That is the safe direction:
     /// sequences may skip, they may never repeat.
     fn reserve_publisher_sequence(&self, target: &str, prior: u64) -> Result<u64>;
+
+    /// Bind Odin's topology Ed25519 verifying key so persisted correlations are
+    /// cryptographically authenticated before their `publisher_sequence` can
+    /// advance watermarks or in-process sequence floors.
+    fn bind_topology_verifier(&self, _identity_id: &str, _public_key: [u8; 32]) {}
 }
 
 /// Odin's durable replay and correlation store. It persists existing CultNet
@@ -651,6 +664,7 @@ pub trait OdinTopologyStore {
 pub struct CultCacheOdinTopologyStore {
     path: PathBuf,
     watermark_floor: std::sync::Mutex<BTreeMap<String, u64>>,
+    topology_verifier: std::sync::Mutex<Option<(String, [u8; 32])>>,
 }
 
 impl CultCacheOdinTopologyStore {
@@ -658,6 +672,7 @@ impl CultCacheOdinTopologyStore {
         let store = Self {
             path: path.into(),
             watermark_floor: std::sync::Mutex::new(BTreeMap::new()),
+            topology_verifier: std::sync::Mutex::new(None),
         };
         if let Ok(Some(entries)) = read_regular_file_snapshot(&store.path) {
             store.observe_entries(&entries);
@@ -665,8 +680,44 @@ impl CultCacheOdinTopologyStore {
         store
     }
 
+    pub fn with_verifier(self, identity_id: impl Into<String>, public_key: [u8; 32]) -> Self {
+        self.bind_topology_verifier(&identity_id.into(), public_key);
+        self
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    fn verify_correlation_bytes(&self, canonical_bytes: &[u8]) -> bool {
+        let verifier = self
+            .topology_verifier
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some((expected_identity, public_key)) = verifier else {
+            return true;
+        };
+        let Ok((signed, unsigned)) =
+            OdinRuntimeTopologyCorrelationRecord::decode_canonical_signed_payload(canonical_bytes)
+        else {
+            return false;
+        };
+        if signed.signer_identity_id != expected_identity {
+            return false;
+        }
+        verify_service_identity_signature_with_public_key::<
+            OdinTopologyIdentity,
+            OdinRuntimeTopologyCorrelationPurpose,
+        >(
+            &public_key,
+            &unsigned,
+            &ServiceIdentitySignature {
+                identity_id: signed.signer_identity_id,
+                signature: signed.signature,
+            },
+        )
+        .is_ok()
     }
 
     fn record_floor(&self, target: &str, sequence: u64) {
@@ -717,6 +768,7 @@ impl CultCacheOdinTopologyStore {
                 }
             } else if entry.r#type == OdinRuntimeTopologyCorrelationRecord::TYPE
                 && let Ok(stored) = decode_correlation_envelope(entry)
+                && self.verify_correlation_bytes(&stored.canonical_bytes)
                 && let Ok(corr) = decode_correlation(&stored.canonical_bytes)
                 && corr.publisher_sequence > 0
             {
@@ -762,7 +814,9 @@ impl CultCacheOdinTopologyStore {
                 if entry.r#type == OdinRuntimeTopologyCorrelationRecord::TYPE
                     && IncarnationRef::parse_key(&entry.key).is_none()
                 {
-                    if let Ok(corr) = decode_legacy_correlation_envelope(entry) {
+                    if self.verify_correlation_bytes(&entry.payload)
+                        && let Ok(corr) = decode_legacy_correlation_envelope(entry)
+                    {
                         legacy_max
                             .entry(corr.target)
                             .and_modify(|v| *v = (*v).max(corr.publisher_sequence))
@@ -799,6 +853,20 @@ impl CultCacheOdinTopologyStore {
 }
 
 impl OdinTopologyStore for CultCacheOdinTopologyStore {
+    fn bind_topology_verifier(&self, identity_id: &str, public_key: [u8; 32]) {
+        *self
+            .topology_verifier
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((identity_id.to_string(), public_key));
+        self.watermark_floor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        if let Ok(Some(entries)) = read_regular_file_snapshot(&self.path) {
+            self.observe_entries(&entries);
+        }
+    }
+
     fn read(&self, mut query: OdinStoreQuery) -> Result<OdinStoreSnapshot> {
         query.dependencies.sort();
         query.dependencies.dedup();
@@ -967,17 +1035,20 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
             // or in-process watermark floor.
             let stored = decode_correlation_envelope(current)?;
             let withdrawn = decode_correlation(&stored.canonical_bytes)?;
+            let verified_seq = if self.verify_correlation_bytes(&stored.canonical_bytes) {
+                withdrawn.publisher_sequence
+            } else {
+                0
+            };
             let mut replacement = entries
                 .iter()
                 .filter(|entry| *entry != current)
                 .cloned()
                 .collect::<Vec<_>>();
-            // Atomically persist the withdrawn correlation's publisher_sequence in the
-            // target's watermark record so restarting after withdrawal never resets to 1.
             let kept = upsert_watermark_strict(
                 &mut replacement,
                 &withdrawn.target,
-                withdrawn.publisher_sequence,
+                verified_seq,
                 &Utc::now().to_rfc3339(),
             )?;
             if SingleFileMessagePackBackingStore::new(&self.path)
@@ -1036,6 +1107,7 @@ impl OdinTopologyStore for CultCacheOdinTopologyStore {
                         && corr_key_counts.get(entry.key.as_str()).copied().unwrap_or(0) == 1
                 })
                 .filter_map(|entry| decode_correlation_envelope(entry).ok())
+                .filter(|stored| self.verify_correlation_bytes(&stored.canonical_bytes))
                 .filter_map(|stored| decode_correlation(&stored.canonical_bytes).ok())
                 .filter(|corr| corr.target == target)
                 .map(|corr| corr.publisher_sequence)
@@ -1333,6 +1405,7 @@ where
         idunn_anchor: ServiceIdentityTrustAnchor,
         policy: AuthenticationPolicy,
     ) -> Self {
+        store.bind_topology_verifier(signer.identity_id(), *signer.public_key());
         Self {
             projections,
             store,
@@ -1342,6 +1415,76 @@ where
             policy,
             admitted_activations: std::sync::Mutex::new(BTreeMap::new()),
         }
+    }
+
+    pub fn store(&self) -> &S {
+        &self.store
+    }
+
+    /// Cryptographically authenticate a stored presence envelope against the
+    /// live Idunn projection and `idunn_anchor` before serving it as
+    /// `odin-observed` in the public RUDP catalog.
+    pub fn verify_public_presence(
+        &self,
+        envelope: &CultCacheEnvelope,
+        projection: &IdunnRuntimeProjection,
+        now: u64,
+    ) -> Result<Option<GameCultRuntimePresenceHealthRecord>> {
+        if envelope.schema_id.as_deref() != Some(GAMECULT_RUNTIME_PRESENCE_HEALTH_SCHEMA) {
+            return Ok(None);
+        }
+        let presence = decode_presence(&envelope.payload)?;
+        let stored_at = match parse_rfc3339_millis(&envelope.stored_at) {
+            Ok(ts) => ts,
+            Err(_) => return Ok(None),
+        };
+        if stored_at > now.saturating_add(self.policy.presence_maximum_future_skew_millis) {
+            return Ok(None);
+        }
+        let expected_key = presence_store_key(
+            &IncarnationRef::new(
+                presence.target.clone(),
+                presence.expected_projection_sha256.clone(),
+            ),
+            &presence.signer_identity_id,
+        );
+        if envelope.key != expected_key {
+            return Ok(None);
+        }
+        if projection.validate().is_err() {
+            return Ok(None);
+        }
+        let (Some(authority), authority_disagreements) =
+            classify_runtime_authority(projection, &self.idunn_anchor, now)?
+        else {
+            return Ok(None);
+        };
+        if !authority_disagreements.is_empty() {
+            return Ok(None);
+        }
+        if authenticate_runtime_presence_claim(
+            &envelope.payload,
+            &authority,
+            self.presence_context(stored_at),
+        )
+        .is_err()
+        {
+            return Ok(None);
+        }
+        let Ok(claim) = authenticate_runtime_presence_claim(
+            &envelope.payload,
+            &authority,
+            self.presence_context(now),
+        ) else {
+            return Ok(None);
+        };
+        let Ok(correlated) = correlate_runtime_presence_claim(claim, &authority) else {
+            return Ok(None);
+        };
+        if !correlated.disagreements().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(presence))
     }
 
     fn record_admitted_activation(&self, presence_key: &str, activation_sha256: &str) {
@@ -1813,14 +1956,25 @@ where
             } else {
                 None
             };
+            let prior_verified = observed
+                .correlation
+                .as_ref()
+                .is_some_and(|stored| self.verify_stored_correlation_signature(stored));
+            let verified_prior_seq = if prior_verified {
+                prior.as_ref().map_or(0, |record| record.publisher_sequence)
+            } else {
+                0
+            };
+            let refresh_due = prior.as_ref().is_some_and(|record| {
+                now.saturating_sub(record.observed_at_unix_millis)
+                    >= self.policy.correlation_maximum_age_millis / 2
+            });
             if replacement_presence.is_none()
                 && replacement_admitted_activation.is_none()
+                && !refresh_due
+                && prior_verified
                 && let Some(prior) = &prior
                 && same_correlation_facts(prior, &correlation)
-                && observed
-                    .correlation
-                    .as_ref()
-                    .is_some_and(|stored| self.verify_stored_correlation_signature(stored))
             {
                 return Ok(observed
                     .correlation
@@ -1832,9 +1986,7 @@ where
             // watermark or fsync the store in a refresh loop.
             {
                 let mut preview = correlation.clone();
-                preview.publisher_sequence = prior
-                    .as_ref()
-                    .map_or(1, |record| record.publisher_sequence.saturating_add(1).max(1));
+                preview.publisher_sequence = verified_prior_seq.saturating_add(1).max(1);
                 preview.unsigned_signature_payload()?;
                 preview.signature = vec![0; 64];
                 preview.validate_against_expected(&projection.expected, lease_sha256.as_deref())?;
@@ -1842,13 +1994,13 @@ where
             // Reserved only after the dedupe and shape validation: a refresh
             // that observes nothing new or would fail validation must not burn
             // a sequence or fsync the store. Reserved from a mark that survives
-            // withdrawal, not derived from the stored correlation, so a
-            // withdrawn correlation does not take the count with it. See
+            // withdrawal, not derived from an unverified stored correlation, so
+            // a withdrawn correlation does not take the count with it and a
+            // forged correlation cannot exhaust the sequence space. See
             // TOPOLOGY_PUBLISHER_WATERMARK_SCHEMA.
-            correlation.publisher_sequence = self.store.reserve_publisher_sequence(
-                &observed.query.incarnation.target,
-                prior.as_ref().map_or(0, |record| record.publisher_sequence),
-            )?;
+            correlation.publisher_sequence = self
+                .store
+                .reserve_publisher_sequence(&observed.query.incarnation.target, verified_prior_seq)?;
             correlation.signature = self
                 .signer
                 .sign_correlation(&correlation.unsigned_signature_payload()?)?;
@@ -2001,6 +2153,8 @@ where
             .context(PresenceAuthorityRefused(
                 "runtime presence does not authenticate under the projected authority",
             ))?;
+            authenticate_runtime_presence_claim(bytes, authority, self.presence_context(now))
+                .context("runtime presence is stale or future-dated relative to Odin clock")?;
             let same_publisher = match observed.presence.as_ref() {
                 Some(stored) => {
                     let claims_current_activation = admitted_activation_proves_current

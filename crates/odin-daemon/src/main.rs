@@ -31,8 +31,9 @@ use cultnet_rs::{
     IdunnExpectedIncarnationRecord, IdunnProcessWriteLeaseRecord, IdunnRuntimeActivationRecord,
     IdunnRuntimeActivationSigner, IdunnServiceIdentity,
     OdinRuntimeTopologyCorrelationRecord, OdinTopologyIdentity, ServiceIdentityProfile,
-    ServiceIdentitySigner, ServiceIdentityTrustAnchor, derive_service_identity_id,
-    open_service_identity_credential_reader, verify_runtime_authority,
+    ServiceIdentitySignature, ServiceIdentitySigner, ServiceIdentityTrustAnchor,
+    derive_service_identity_id, open_service_identity_credential_reader, verify_runtime_authority,
+    verify_service_identity_signature_with_public_key,
 };
 use fs2::FileExt;
 use odin_daemon::{
@@ -222,6 +223,7 @@ impl RuntimeState {
                 .entry()
                 .identity_id
                 .as_str(),
+            &authority_material.provider_signer.entry().public_key,
         )?;
 
         Ok(Self {
@@ -300,7 +302,11 @@ impl RuntimeState {
 
     fn retire_legacy_correlations(&self) -> Result<usize> {
         self.require_current_write_lease()?;
-        CultCacheOdinTopologyStore::new(&self.options.store).retire_legacy_correlations()
+        self.topology
+            .as_ref()
+            .context("Odin topology authority is absent")?
+            .store()
+            .retire_legacy_correlations()
     }
 
     /// The one admission path for a runtime-presence document, whether a
@@ -561,10 +567,12 @@ impl RuntimeState {
     ) -> Result<Vec<CultNetRawDocumentRecord>> {
         let entries = read_regular_file_snapshot(&self.options.store)?.unwrap_or_default();
         let projections = CultCacheIdunnProjectionSource::new(&self.options.idunn_projection);
-        let mut selected = BTreeMap::new();
+        let mut seen_envelopes: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut selected: BTreeMap<(String, String), (CultNetRawDocumentRecord, Option<PresenceRank>)> =
+            BTreeMap::new();
         for envelope in &entries {
-            let document = match self.public_document(&projections, envelope) {
-                Ok(Some(document)) => document,
+            let (document, rank) = match self.public_document(&projections, envelope) {
+                Ok(Some(pair)) => pair,
                 Ok(None) => continue,
                 Err(error) => {
                     self.log_repeating(
@@ -577,13 +585,29 @@ impl RuntimeState {
             if !query_allows(query, &document) {
                 continue;
             }
-            let identity = (document.schema_id.clone(), document.record_key.clone());
             ensure!(
-                selected.insert(identity, document).is_none(),
-                "Odin catalog contains duplicate public document identities"
+                seen_envelopes.insert((envelope.r#type.clone(), envelope.key.clone())),
+                "Odin catalog contains duplicate stored envelopes for ({}, {})",
+                envelope.r#type,
+                envelope.key
             );
+            let identity = (document.schema_id.clone(), document.record_key.clone());
+            match selected.get(&identity) {
+                None => {
+                    selected.insert(identity, (document, rank));
+                }
+                Some((_, Some(existing_rank))) if rank.is_some() => {
+                    let candidate_rank = rank.as_ref().unwrap();
+                    if candidate_rank > existing_rank {
+                        selected.insert(identity, (document, rank));
+                    }
+                }
+                Some(_) => {
+                    bail!("Odin catalog contains duplicate public document identities");
+                }
+            }
         }
-        Ok(selected.into_values().collect())
+        Ok(selected.into_values().map(|(doc, _)| doc).collect())
     }
 
     /// One stored record as the Verse sees it; `None` when it is not public.
@@ -591,69 +615,70 @@ impl RuntimeState {
         &self,
         projections: &CultCacheIdunnProjectionSource,
         envelope: &CultCacheEnvelope,
-    ) -> Result<Option<CultNetRawDocumentRecord>> {
+    ) -> Result<Option<(CultNetRawDocumentRecord, Option<PresenceRank>)>> {
         let Some(schema_id) = envelope.schema_id.clone() else {
             return Ok(None);
         };
         if envelope.r#type != GameCultRuntimePresenceHealthRecord::TYPE {
             return Ok(is_peer_document_type(&envelope.r#type).then(|| {
-                CultNetRawDocumentRecord {
-                    schema_id,
-                    record_key: envelope.key.clone(),
-                    stored_at: envelope.stored_at.clone(),
-                    payload_encoding: CultNetRawPayloadEncoding::Messagepack,
-                    payload: envelope.payload.clone(),
-                    source_runtime_id: None,
-                    source_agent_id: None,
-                    source_role: None,
-                    tags: None,
-                }
+                (
+                    CultNetRawDocumentRecord {
+                        schema_id,
+                        record_key: envelope.key.clone(),
+                        stored_at: envelope.stored_at.clone(),
+                        payload_encoding: CultNetRawPayloadEncoding::Messagepack,
+                        payload: envelope.payload.clone(),
+                        source_runtime_id: None,
+                        source_agent_id: None,
+                        source_role: None,
+                        tags: None,
+                    },
+                    None,
+                )
             }));
         }
-        let presence = decode_presence(&envelope.payload)?;
-        let now = unix_millis()?;
-        let policy = AuthenticationPolicy::default();
-        if presence.observed_at_unix_millis
-            > now.saturating_add(policy.presence_maximum_future_skew_millis)
-            || now.saturating_sub(presence.observed_at_unix_millis)
-                > policy.presence_maximum_age_millis
-        {
-            return Ok(None);
-        }
+        let topology = self
+            .topology
+            .as_ref()
+            .context("Odin topology authority is absent")?;
+        let presence_hint = decode_presence(&envelope.payload)?;
         let Some(projection) = projections.projection(&IncarnationRef::new(
-            presence.target.clone(),
-            presence.expected_projection_sha256.clone(),
+            presence_hint.target.clone(),
+            presence_hint.expected_projection_sha256.clone(),
         ))?
         else {
             return Ok(None);
         };
-        if projection.expected.expected_signer_identity_id != presence.signer_identity_id
-            || projection
-                .activation
-                .as_ref()
-                .map(IdunnRuntimeActivationRecord::canonical_sha256)
-                .transpose()?
-                .as_deref()
-                != Some(presence.activation_witness_sha256.as_str())
-            || projection
-                .activation
-                .as_ref()
-                .map(|activation| activation.runtime_instance_id.as_str())
-                != Some(presence.runtime_instance_id.as_str())
-        {
+        let now = unix_millis()?;
+        let Some(presence) = topology.verify_public_presence(envelope, &projection, now)? else {
             return Ok(None);
-        }
-        Ok(Some(CultNetRawDocumentRecord {
-            schema_id,
-            record_key: presence.target.clone(),
-            stored_at: envelope.stored_at.clone(),
-            payload_encoding: CultNetRawPayloadEncoding::Messagepack,
-            payload: envelope.payload.clone(),
-            source_runtime_id: Some(presence.runtime_id),
-            source_agent_id: Some(presence.signer_identity_id),
-            source_role: Some("runtime-presence-health-publisher".into()),
-            tags: Some(vec!["odin-observed".into()]),
-        }))
+        };
+        let lease_sha = projection
+            .current_lease
+            .as_ref()
+            .and_then(|lease| lease.canonical_sha256().ok());
+        let lease_bound = lease_sha.is_some() && presence.write_lease_sha256 == lease_sha;
+        let rank = PresenceRank {
+            lease_bound,
+            is_active: presence.state == "active",
+            observed_at_ms: presence.observed_at_unix_millis,
+            publisher_sequence: presence.publisher_sequence,
+            incarnation_key: envelope.key.clone(),
+        };
+        Ok(Some((
+            CultNetRawDocumentRecord {
+                schema_id,
+                record_key: presence.target.clone(),
+                stored_at: envelope.stored_at.clone(),
+                payload_encoding: CultNetRawPayloadEncoding::Messagepack,
+                payload: envelope.payload.clone(),
+                source_runtime_id: Some(presence.runtime_id),
+                source_agent_id: Some(presence.signer_identity_id),
+                source_role: Some("runtime-presence-health-publisher".into()),
+                tags: Some(vec!["odin-observed".into()]),
+            },
+            Some(rank),
+        )))
     }
 
     /// Log a line that a persistent fault would otherwise repeat on every pass:
@@ -767,11 +792,24 @@ impl LogGate {
 }
 
 fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "Usage: odin-daemon --store <PATH> --idunn-projection <PATH> --idunn-trust-anchor <PATH>\n\
+             Env: GAMECULT_IDUNN_RUNTIME_BUNDLE, GAMECULT_IDUNN_CANDIDATE_BIND, \
+             GAMECULT_IDUNN_PROCESS_WRITE_LEASE, ODIN_TOPOLOGY_IDENTITY, LISTEN_PID, LISTEN_FDS"
+        );
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("odin-daemon {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     // Capture inherited systemd signer FDs 3 and 4 FIRST, before binding any
     // socket or opening any file, so no FD allocation in this process can ever
     // alias FD 3 or FD 4.
     let signer_descriptors = take_runtime_signer_descriptors()?;
-    let options = parse_options(std::env::args().skip(1))?;
+    let options = parse_options(args.into_iter())?;
     let candidate: SocketAddr = required_environment(CANDIDATE_BIND_ENVIRONMENT)?
         .parse()
         .context("parsing Idunn candidate bind")?;
@@ -1360,11 +1398,27 @@ fn read_process_write_lease(path: &Path) -> Result<Option<IdunnProcessWriteLease
     Ok(Some(lease))
 }
 
+/// Deterministic ranking for selecting the winning incarnation's presence when
+/// Idunn projects incumbent and candidate incarnations simultaneously during a
+/// blue/green deploy window.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PresenceRank {
+    lease_bound: bool,
+    is_active: bool,
+    observed_at_ms: u64,
+    publisher_sequence: u64,
+    incarnation_key: String,
+}
+
 /// The highest publisher sequence Odin's own signer has stored, so the next
-/// presence continues from it. Only presences keyed under Odin's own target are
-/// read, and one that does not decode is skipped: a bad record can lower the
-/// count it carried, and can never stop Odin starting.
-fn prior_self_publisher_sequence(path: &Path, signer_identity_id: &str) -> Result<u64> {
+/// presence continues from it. Only presences keyed under Odin's own target
+/// whose Ed25519 signature verifies under Odin's provider key are trusted, so
+/// forged unsigned records cannot exhaust `publisher_sequence` at startup.
+fn prior_self_publisher_sequence(
+    path: &Path,
+    signer_identity_id: &str,
+    signer_public_key: &[u8; 32],
+) -> Result<u64> {
     let Some(entries) = read_regular_file_snapshot(path)? else {
         return Ok(0);
     };
@@ -1385,7 +1439,24 @@ fn prior_self_publisher_sequence(path: &Path, signer_identity_id: &str) -> Resul
             }
         })
         .filter(|presence| {
-            presence.target == TARGET && presence.signer_identity_id == signer_identity_id
+            if presence.target != TARGET || presence.signer_identity_id != signer_identity_id {
+                return false;
+            }
+            let Ok(proof_payload) = presence.canonical_proof_payload() else {
+                return false;
+            };
+            verify_service_identity_signature_with_public_key::<
+                GameCultProviderHealthIdentity,
+                GameCultRuntimePresenceHealthPurpose,
+            >(
+                signer_public_key,
+                &proof_payload,
+                &ServiceIdentitySignature {
+                    identity_id: presence.signer_identity_id.clone(),
+                    signature: presence.signature.clone(),
+                },
+            )
+            .is_ok()
         })
         .map(|presence| presence.publisher_sequence)
         .max()
@@ -1584,22 +1655,41 @@ fn validate_bounded_msgpack_payload(bytes: &[u8]) -> Result<()> {
             }
             0xa0..=0xbf => {
                 let len = usize::from(marker & 0x1f);
-                take(&mut pos, len)?;
+                let s = take(&mut pos, len)?;
+                std::str::from_utf8(s).context("invalid UTF-8 in MessagePack string")?;
             }
-            0xc4 | 0xd9 => {
+            0xc4 => {
                 let len = usize::from(take(&mut pos, 1)?[0]);
                 take(&mut pos, len)?;
             }
-            0xc5 | 0xda => {
+            0xd9 => {
+                let len = usize::from(take(&mut pos, 1)?[0]);
+                let s = take(&mut pos, len)?;
+                std::str::from_utf8(s).context("invalid UTF-8 in MessagePack string")?;
+            }
+            0xc5 => {
                 let b = take(&mut pos, 2)?;
                 let len = usize::from(u16::from_be_bytes([b[0], b[1]]));
                 take(&mut pos, len)?;
             }
-            0xc6 | 0xdb => {
+            0xda => {
+                let b = take(&mut pos, 2)?;
+                let len = usize::from(u16::from_be_bytes([b[0], b[1]]));
+                let s = take(&mut pos, len)?;
+                std::str::from_utf8(s).context("invalid UTF-8 in MessagePack string")?;
+            }
+            0xc6 => {
                 let b = take(&mut pos, 4)?;
                 let len = usize::try_from(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
                     .context("MessagePack length overflows usize")?;
                 take(&mut pos, len)?;
+            }
+            0xdb => {
+                let b = take(&mut pos, 4)?;
+                let len = usize::try_from(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+                    .context("MessagePack length overflows usize")?;
+                let s = take(&mut pos, len)?;
+                std::str::from_utf8(s).context("invalid UTF-8 in MessagePack string")?;
             }
             0xc7 => {
                 let len = usize::from(take(&mut pos, 1)?[0]);
